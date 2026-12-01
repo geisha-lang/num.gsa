@@ -643,7 +643,8 @@ def testV02Features(): Void = {
     let crm = expectOk(corrMatrix(obs));
     assert(approx(expectOk(get2(crm, 0, 1)), 1.0, 1.0e-12));
 
-    // Astra PR #1 numerical regressions: shift-stabilized covMatrix, rollingStd2d, pctChange2d
+    // Astra PR #1 Round 1 & 2 numerical regressions:
+    // bit-exact power-of-2 scaled covMatrix, rollingStd2d, pctChange2d
     let constHuge = expectOk(mat([[1.0e308], [1.0e308]]));
     assert(approx(expectOk(get2(expectOk(covMatrix(constHuge, Pop)), 0, 0)), 0.0, 1.0e-12));
     assert(approx(expectOk(get2(expectOk(rollingStd2d(constHuge, 2, 2, Pop)), 1, 0)), 0.0, 1.0e-12));
@@ -652,6 +653,17 @@ def testV02Features(): Void = {
     assert(approx(expectOk(get2(expectOk(rollingStd2d(nearBig, 2, 2, Pop)), 1, 0)), 1.0, 1.0e-12));
     let flipHuge = expectOk(mat([[1.0e308], [-1.0e308]]));
     assert(approx(expectOk(get2(expectOk(pctChange2d(flipHuge, 1)), 1, 0)), -2.0, 1.0e-12));
+    // Astra PR #1 Round 2 P1: row-order invariance for [(1e16,0), (0,-1), (1,1)] -> 1/3
+    let orderA = expectOk(mat([[1.0e16, 0.0], [0.0, -1.0], [1.0, 1.0]]));
+    let orderB = expectOk(mat([[0.0, -1.0], [1.0, 1.0], [1.0e16, 0.0]]));
+    assert(approx(expectOk(get2(expectOk(covMatrix(orderA, Pop)), 0, 1)), 1.0 / 3.0, 1.0e-12));
+    assert(approx(expectOk(get2(expectOk(covMatrix(orderB, Pop)), 0, 1)), 1.0 / 3.0, 1.0e-12));
+    // Astra PR #1 Round 2 P2: extreme scale [a, -a] std & var without overflow/underflow
+    let symHuge = expectOk(mat([[1.0e154], [-1.0e154]]));
+    assert(approx(expectOk(get2(expectOk(rollingStd2d(symHuge, 2, 2, Pop)), 1, 0)), 1.0e154, 1.0e142));
+    assert(approx(expectOk(get2(expectOk(covMatrix(symHuge, Pop)), 0, 0)), 1.0e308, 1.0e296));
+    let symTiny = expectOk(mat([[1.0e-200], [-1.0e-200]]));
+    assert(approx(expectOk(get2(expectOk(rollingStd2d(symTiny, 2, 2, Pop)), 1, 0)), 1.0e-200, 1.0e-212));
 
     // 4. 2D panel time-series ops
     let pnl = expectOk(mat([[1.0, 10.0], [2.0, 20.0], [4.0, 40.0]]));

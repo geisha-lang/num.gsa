@@ -481,7 +481,7 @@ def findZipEocd(mm: Mmap): Result Int64 NumErr = {
 
 def u32MaxVal(): Int64 = (intToI64(1) << 32) - intToI64(1)
 
-def parseZipCentralDir(mm: Mmap): Result (List ZipEntry) NumErr = {
+def parseZipCentralDir(mm: Mmap): Result (Int64, List ZipEntry) NumErr = {
     let eocd = findZipEocd(mm)?;
     let diskNo = readU16LeMmap(mm, eocd + intToI64(4));
     let cdDisk = readU16LeMmap(mm, eocd + intToI64(6));
@@ -517,10 +517,13 @@ def parseZipCentralDir(mm: Mmap): Result (List ZipEntry) NumErr = {
                 let nameLen = readU16LeMmap(mm, @cur + intToI64(28));
                 let extraLen = readU16LeMmap(mm, @cur + intToI64(30));
                 let commLen = readU16LeMmap(mm, @cur + intToI64(32));
+                let diskStart = readU16LeMmap(mm, @cur + intToI64(34));
                 let lfh = readU32LeMmap(mm, @cur + intToI64(42));
                 let entrySize = intToI64(46) + intToI64(nameLen) + intToI64(extraLen) + intToI64(commLen);
                 if ((flags & 1) != 0) {
                     err <- Some(InvalidNpy("encrypted ZIP members are not supported"))
+                } else if (diskStart != 0) {
+                    err <- Some(InvalidNpy("multi-disk ZIP members are not supported"))
                 } else if (comp == u32Max || uncomp == u32Max || lfh == u32Max) {
                     err <- Some(InvalidNpy("ZIP64 member metadata is not supported"))
                 } else if (@cur + entrySize > cdEnd) {
@@ -542,7 +545,9 @@ def parseZipCentralDir(mm: Mmap): Result (List ZipEntry) NumErr = {
         };
         match @err {
             Some(e) -> Err(e),
-            None -> Ok(listRev(@entries)),
+            None ->
+                if (@cur != cdEnd) Err(InvalidNpy("trailing unparsed bytes in ZIP central directory"))
+                else Ok((cdOff, listRev(@entries))),
         }
     }
 }
@@ -550,7 +555,7 @@ def parseZipCentralDir(mm: Mmap): Result (List ZipEntry) NumErr = {
 /// List all member names inside a `.npz` archive (e.g. `["a.npy", "b.npy"]`).
 pub def listNpz(path: String): Result (List String) NumErr =
     match withMmap(path, (mm) -> {
-        let entries = parseZipCentralDir(mm)?;
+        let (_, entries) = parseZipCentralDir(mm)?;
         let acc = cell Nil;
         let cur = cell entries;
         while (match @cur { Cons(_, _) -> true, Nil -> false }) {
@@ -747,8 +752,7 @@ def (NpyCodec a) => decodeNpyFromMem(bufPtr: Ptr, totalLen: Int64): Result (NdAr
 /// exact Stored/Deflate sizes, and ZIP CRC-32.
 pub def (NpyCodec a) => loadNpz(path: String, member: String): Result (NdArray a) NumErr =
     match withMmap(path, (mm) -> {
-        let entries = parseZipCentralDir(mm)?;
-        let total = mmapLen(mm);
+        let (cdOff, entries) = parseZipCentralDir(mm)?;
         let altName = member + ".npy";
         let exactMatch: Cell (Option ZipEntry) = cell None;
         let altMatch: Cell (Option ZipEntry) = cell None;
@@ -771,16 +775,25 @@ pub def (NpyCodec a) => loadNpz(path: String, member: String): Result (NdArray a
         match chosenOpt {
             None -> Err(InvalidNpy("loadNpz: member '" + member + "' not found in " + path)),
             Some(e) ->
-                if (e.lfhOff + intToI64(30) > total) Err(InvalidNpy("loadNpz: truncated local file header"))
+                if (e.lfhOff + intToI64(30) > cdOff) Err(InvalidNpy("loadNpz: truncated local file header"))
                 else if (mmapByteAt64(mm, e.lfhOff) != 80 || mmapByteAt64(mm, e.lfhOff + intToI64(1)) != 75 ||
                          mmapByteAt64(mm, e.lfhOff + intToI64(2)) != 3 || mmapByteAt64(mm, e.lfhOff + intToI64(3)) != 4) {
                     Err(InvalidNpy("loadNpz: bad ZIP local file header signature"))
                 } else {
+                    let lFlags = readU16LeMmap(mm, e.lfhOff + intToI64(6));
+                    let lMethod = readU16LeMmap(mm, e.lfhOff + intToI64(8));
                     let lNameLen = readU16LeMmap(mm, e.lfhOff + intToI64(26));
                     let lExtraLen = readU16LeMmap(mm, e.lfhOff + intToI64(28));
-                    let dataPos = e.lfhOff + intToI64(30) + intToI64(lNameLen) + intToI64(lExtraLen);
-                    if (dataPos > total || e.compSize > total - dataPos) {
-                        Err(InvalidNpy("loadNpz: truncated member payload"))
+                    let nameEnd = e.lfhOff + intToI64(30) + intToI64(lNameLen);
+                    let dataPos = nameEnd + intToI64(lExtraLen);
+                    if ((lFlags & 1) != 0) {
+                        Err(InvalidNpy("loadNpz: encrypted local member is not supported"))
+                    } else if (lMethod != e.method) {
+                        Err(InvalidNpy("loadNpz: local header method does not match central directory"))
+                    } else if (nameEnd > cdOff || dataPos > cdOff || e.compSize > cdOff - dataPos) {
+                        Err(InvalidNpy("loadNpz: local member exceeds central directory boundary"))
+                    } else if (ptrSliceToString(ptrOffset64(mm.ptr, e.lfhOff + intToI64(30)), lNameLen) != e.name) {
+                        Err(InvalidNpy("loadNpz: local header filename does not match central directory"))
                     } else if (e.method == 0) {
                         if (e.compSize != e.uncompSize) {
                             Err(InvalidNpy("loadNpz: Stored member compSize != uncompSize"))

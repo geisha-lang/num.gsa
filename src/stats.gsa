@@ -981,15 +981,14 @@ pub def rollingStd1d(a: NdArray Float, window: Int, minPeriods: Int, dof: Dof): 
                 let i = cell 0;
                 while (@i < n) {
                     let lo = if (@i + 1 > window) @i + 1 - window else 0;
-                    let anchor = cell 0.0;
-                    let s = cell 0.0;
+                    let maxAbs = cell 0.0;
                     let cnt = cell 0;
                     let j = cell lo;
                     while (@j <= @i) {
                         let v = scopedPtrReadF64Le64(ps, (a.offset + intToI64(@j) * st) * intToI64(8));
                         if (isFinite64(v)) {
-                            if (@cnt == 0) anchor <- v
-                            else s <- @s + (v - @anchor);
+                            let av = abs(v);
+                            if (av > @maxAbs) maxAbs <- av else ();
                             cnt <- @cnt + 1
                         } else ();
                         j <- @j + 1
@@ -997,19 +996,46 @@ pub def rollingStd1d(a: NdArray Float, window: Int, minPeriods: Int, dof: Dof): 
                     let denom = match dof { Pop -> @cnt, Sample -> @cnt - 1 };
                     let ov =
                         if (@cnt < minPeriods || denom <= 0) nan64()
+                        else if (@maxAbs == 0.0) 0.0
                         else {
-                            let muShift = @s / intToFloat(@cnt);
+                            // Bit-exact power-of-2 scaling (2^600 / 2^-600) avoids overflow/underflow without mantissa loss
+                            let invScale =
+                                if (@maxAbs > 1.0e100) 2.4099198651028841e-181
+                                else if (@maxAbs < 1.0e-100) 4.149515568880993e180
+                                else 1.0;
+                            let scale =
+                                if (@maxAbs > 1.0e100) 4.149515568880993e180
+                                else if (@maxAbs < 1.0e-100) 2.4099198651028841e-181
+                                else 1.0;
+                            let s = cell 0.0;
+                            let sc = cell 0.0;
+                            let m1 = cell lo;
+                            while (@m1 <= @i) {
+                                let v = scopedPtrReadF64Le64(ps, (a.offset + intToI64(@m1) * st) * intToI64(8));
+                                if (isFinite64(v)) {
+                                    let xv = v * invScale;
+                                    let t = @s + xv;
+                                    let z = t - @s;
+                                    let e = (@s - (t - z)) + (xv - z);
+                                    s <- t;
+                                    sc <- @sc + e
+                                } else ();
+                                m1 <- @m1 + 1
+                            };
+                            let nF = intToFloat(@cnt);
+                            let muHi = @s / nF;
+                            let muLo = @sc / nF;
                             let ss = cell 0.0;
                             let k = cell lo;
                             while (@k <= @i) {
                                 let v = scopedPtrReadF64Le64(ps, (a.offset + intToI64(@k) * st) * intToI64(8));
                                 if (isFinite64(v)) {
-                                    let d = (v - @anchor) - muShift;
+                                    let d = (v * invScale - muHi) - muLo;
                                     ss <- @ss + d * d
                                 } else ();
                                 k <- @k + 1
                             };
-                            sqrt(@ss / intToFloat(denom))
+                            scale * sqrt(@ss / intToFloat(denom))
                         };
                     scopedPtrWriteF64Le64(pd, intToI64(@i) * intToI64(8), ov);
                     i <- @i + 1
@@ -1152,43 +1178,86 @@ def pairCovF64(x: NdArray Float, y: NdArray Float, dof: Dof): Float = {
     let sy = immArrayGet(y.strides, 0);
     withForeignPtr(x.buf, (px) ->
         withForeignPtr(y.buf, (py) -> {
-            let ax = cell 0.0;
-            let ay = cell 0.0;
-            let sumX = cell 0.0;
-            let sumY = cell 0.0;
+            let maxAbsX = cell 0.0;
+            let maxAbsY = cell 0.0;
             let cnt = cell 0;
             let i = cell 0;
             while (@i < n) {
                 let vx = scopedPtrReadF64Le64(px, (x.offset + intToI64(@i) * sx) * intToI64(8));
                 let vy = scopedPtrReadF64Le64(py, (y.offset + intToI64(@i) * sy) * intToI64(8));
                 if (isFinite64(vx) && isFinite64(vy)) {
-                    if (@cnt == 0) {
-                        ax <- vx;
-                        ay <- vy
-                    } else {
-                        sumX <- @sumX + (vx - @ax);
-                        sumY <- @sumY + (vy - @ay)
-                    };
+                    let ax = abs(vx);
+                    let ay = abs(vy);
+                    if (ax > @maxAbsX) maxAbsX <- ax else ();
+                    if (ay > @maxAbsY) maxAbsY <- ay else ();
                     cnt <- @cnt + 1
                 } else ();
                 i <- @i + 1
             };
             let denom = match dof { Pop -> @cnt, Sample -> @cnt - 1 };
             if (denom <= 0) nan64()
+            else if (@maxAbsX == 0.0 || @maxAbsY == 0.0) 0.0
             else {
-                let mx = @sumX / intToFloat(@cnt);
-                let my = @sumY / intToFloat(@cnt);
+                // Bit-exact power-of-2 scaling (2^600 / 2^-600) preserves mantissa & row-order symmetry
+                let invX =
+                    if (@maxAbsX > 1.0e100) 2.4099198651028841e-181
+                    else if (@maxAbsX < 1.0e-100) 4.149515568880993e180
+                    else 1.0;
+                let scX =
+                    if (@maxAbsX > 1.0e100) 4.149515568880993e180
+                    else if (@maxAbsX < 1.0e-100) 2.4099198651028841e-181
+                    else 1.0;
+                let invY =
+                    if (@maxAbsY > 1.0e100) 2.4099198651028841e-181
+                    else if (@maxAbsY < 1.0e-100) 4.149515568880993e180
+                    else 1.0;
+                let scY =
+                    if (@maxAbsY > 1.0e100) 4.149515568880993e180
+                    else if (@maxAbsY < 1.0e-100) 2.4099198651028841e-181
+                    else 1.0;
+                let sumX = cell 0.0;
+                let compX = cell 0.0;
+                let sumY = cell 0.0;
+                let compY = cell 0.0;
+                let m = cell 0;
+                while (@m < n) {
+                    let vx = scopedPtrReadF64Le64(px, (x.offset + intToI64(@m) * sx) * intToI64(8));
+                    let vy = scopedPtrReadF64Le64(py, (y.offset + intToI64(@m) * sy) * intToI64(8));
+                    if (isFinite64(vx) && isFinite64(vy)) {
+                        let xv = vx * invX;
+                        let tx = @sumX + xv;
+                        let zx = tx - @sumX;
+                        let ex = (@sumX - (tx - zx)) + (xv - zx);
+                        sumX <- tx;
+                        compX <- @compX + ex;
+
+                        let yv = vy * invY;
+                        let ty = @sumY + yv;
+                        let zy = ty - @sumY;
+                        let ey = (@sumY - (ty - zy)) + (yv - zy);
+                        sumY <- ty;
+                        compY <- @compY + ey
+                    } else ();
+                    m <- @m + 1
+                };
+                let nF = intToFloat(@cnt);
+                let mxHi = @sumX / nF;
+                let mxLo = @compX / nF;
+                let myHi = @sumY / nF;
+                let myLo = @compY / nF;
                 let acc = cell 0.0;
                 let j = cell 0;
                 while (@j < n) {
                     let vx = scopedPtrReadF64Le64(px, (x.offset + intToI64(@j) * sx) * intToI64(8));
                     let vy = scopedPtrReadF64Le64(py, (y.offset + intToI64(@j) * sy) * intToI64(8));
                     if (isFinite64(vx) && isFinite64(vy)) {
-                        acc <- @acc + ((vx - @ax) - mx) * ((vy - @ay) - my)
+                        let dx = (vx * invX - mxHi) - mxLo;
+                        let dy = (vy * invY - myHi) - myLo;
+                        acc <- @acc + dx * dy
                     } else ();
                     j <- @j + 1
                 };
-                @acc / intToFloat(denom)
+                scX * (scY * (@acc / intToFloat(denom)))
             }
         })
     )
