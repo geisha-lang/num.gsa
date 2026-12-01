@@ -580,6 +580,20 @@ def testNpyRoundtrip(): Void = {
     writeRawNpyV1(pathBadBool, "{'descr': '<f8', 'fortran_order': False garbage, 'shape': (0,), }\n");
     assert(expectErr(inspectNpy(pathBadBool)));
 
+    // Astra PR #3 regression: empty Fortran-order (0, 3) and (3, 0) are C-contiguous & reshapeable
+    let pathEmptyF1 = "/tmp/geisha_num_test_" + tag + "_emptyf1.npy";
+    let pathEmptyF2 = "/tmp/geisha_num_test_" + tag + "_emptyf2.npy";
+    writeRawNpyV1(pathEmptyF1, "{'descr': '<f8', 'fortran_order': True, 'shape': (0, 3), }\n");
+    writeRawNpyV1(pathEmptyF2, "{'descr': '<f8', 'fortran_order': True, 'shape': (3, 0), }\n");
+    let ef1: NdArray Float = expectOk(loadNpy(pathEmptyF1));
+    let ef2: NdArray Float = expectOk(loadNpy(pathEmptyF2));
+    assert(isContiguous(ef1));
+    assert(isContiguous(ef2));
+    assert(len(expectOk(reshape(ef1, [0]))) == 0);
+    assert(len(expectOk(reshape(ef2, [0]))) == 0);
+    let _ = removeFile(pathEmptyF1);
+    let _ = removeFile(pathEmptyF2);
+
     let _ = removeFile(pathF64);
     let _ = removeFile(pathF32);
     let _ = removeFile(pathDblQuote);

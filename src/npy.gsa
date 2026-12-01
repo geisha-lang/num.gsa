@@ -26,7 +26,7 @@ use num.array.{
 extern "fopen" def c_fopen(path: String, mode: String): Option Ptr
 extern "fwrite" def c_fwrite(buf: ScopedPtr, size: Int64, count: Int64, stream: Ptr): Int64
 extern "fclose" def c_fclose(stream: Ptr): Int
-extern noalloc "malloc" def c_malloc(sz: Int64): Ptr
+extern noalloc "malloc" def c_malloc(sz: Int64): Option Ptr
 extern noalloc "free" def c_free(p: Ptr): Void
 extern noalloc "memcpy" def c_memcpy(dst: ScopedPtr, src: Ptr, n: Int64): Ptr
 
@@ -301,7 +301,7 @@ def (NpyCodec a) => wrapLoadedBuffer(
     es: Int,
     fortranOrder: Bool
 ): NdArray a =
-    if (!fortranOrder || immArrayLen(sh) <= 1) unsafeFreeze(out)
+    if (!fortranOrder || immArrayLen(sh) <= 1 || n == intToI64(0)) unsafeFreeze(out)
     else {
         let colSt = computeColMajorStrides(sh);
         NdArrayRepr {
@@ -593,36 +593,37 @@ def decompressRawDeflateToPtr(srcPtr: Ptr, compSize: Int64, uncompSize: Int64): 
         Err(CapacityOverflow("loadNpz: compressed/uncompressed member exceeds 2 GiB single-chunk deflate limit"))
     } else {
         let allocSz = if (uncompSize > intToI64(0)) uncompSize else intToI64(8);
-        let outPtr = c_malloc(allocSz);
-        if (ptrToInt(outPtr) == intToI64(0)) Err(IoError("loadNpz: out of memory allocating inflate buffer"))
-        else {
-            let (rc, availInEnd, totalOutEnd) = withAlloca(112, (strm) -> {
-                let z = cell 0;
-                while (@z < 112) {
-                    scopedPtrSetByte(strm, @z, 0);
-                    z <- @z + 1
-                };
-                // LP64 z_stream layout: next_in@0 (8B), avail_in@8 (4B), next_out@24 (8B), avail_out@32 (4B), total_out@40 (8B)
-                scopedPtrWriteI64Le(strm, intToI64(0), ptrToInt(srcPtr));
-                scopedPtrWriteI32Le(strm, 8, i64ToInt(compSize));
-                scopedPtrWriteI64Le(strm, intToI64(24), ptrToInt(outPtr));
-                scopedPtrWriteI32Le(strm, 32, i64ToInt(uncompSize));
-                let initRc = c_inflateInit2(strm, -15, c_zlibVersion(), 112);
-                if (initRc != 0) (initRc, -1, intToI64(-1))
+        match c_malloc(allocSz) {
+            None -> Err(IoError("loadNpz: out of memory allocating inflate buffer")),
+            Some(outPtr) -> {
+                let (rc, availInEnd, totalOutEnd) = withAlloca(112, (strm) -> {
+                    let z = cell 0;
+                    while (@z < 112) {
+                        scopedPtrSetByte(strm, @z, 0);
+                        z <- @z + 1
+                    };
+                    // LP64 z_stream layout: next_in@0 (8B), avail_in@8 (4B), next_out@24 (8B), avail_out@32 (4B), total_out@40 (8B)
+                    scopedPtrWriteI64Le(strm, intToI64(0), ptrToInt(srcPtr));
+                    scopedPtrWriteI32Le(strm, 8, i64ToInt(compSize));
+                    scopedPtrWriteI64Le(strm, intToI64(24), ptrToInt(outPtr));
+                    scopedPtrWriteI32Le(strm, 32, i64ToInt(uncompSize));
+                    let initRc = c_inflateInit2(strm, -15, c_zlibVersion(), 112);
+                    if (initRc != 0) (initRc, -1, intToI64(-1))
+                    else {
+                        let infRc = c_inflate(strm, 4); // Z_FINISH = 4
+                        let aIn = scopedPtrReadI32Le(strm, 8);
+                        let tOut = scopedPtrReadI64Le(strm, intToI64(40));
+                        let _ = c_inflateEnd(strm);
+                        (infRc, aIn, tOut)
+                    }
+                });
+                // Z_STREAM_END == 1, full input consumed, exact uncompressed size produced
+                if (rc == 1 && availInEnd == 0 && totalOutEnd == uncompSize) Ok(outPtr)
                 else {
-                    let infRc = c_inflate(strm, 4); // Z_FINISH = 4
-                    let aIn = scopedPtrReadI32Le(strm, 8);
-                    let tOut = scopedPtrReadI64Le(strm, intToI64(40));
-                    let _ = c_inflateEnd(strm);
-                    (infRc, aIn, tOut)
+                    c_free(outPtr);
+                    Err(InvalidNpy("loadNpz: zlib raw deflate failed or size mismatch (rc=" + intToStr(rc) + ")"))
                 }
-            });
-            // Z_STREAM_END == 1, full input consumed, exact uncompressed size produced
-            if (rc == 1 && availInEnd == 0 && totalOutEnd == uncompSize) Ok(outPtr)
-            else {
-                c_free(outPtr);
-                Err(InvalidNpy("loadNpz: zlib raw deflate failed or size mismatch (rc=" + intToStr(rc) + ")"))
-            }
+            },
         }
     }
 }
@@ -712,33 +713,34 @@ def decompressRawDeflatePrefix(srcPtr: Ptr, compSize: Int64, maxOut: Int64): Res
         Err(CapacityOverflow("inspectNpz: member size exceeds 2 GiB single-chunk deflate limit"))
     } else {
         let allocSz = if (maxOut > intToI64(0)) maxOut else intToI64(8);
-        let outPtr = c_malloc(allocSz);
-        if (ptrToInt(outPtr) == intToI64(0)) Err(IoError("inspectNpz: out of memory allocating header inflate buffer"))
-        else {
-            let (rc, totalOutEnd) = withAlloca(112, (strm) -> {
-                let z = cell 0;
-                while (@z < 112) {
-                    scopedPtrSetByte(strm, @z, 0);
-                    z <- @z + 1
-                };
-                scopedPtrWriteI64Le(strm, intToI64(0), ptrToInt(srcPtr));
-                scopedPtrWriteI32Le(strm, 8, i64ToInt(compSize));
-                scopedPtrWriteI64Le(strm, intToI64(24), ptrToInt(outPtr));
-                scopedPtrWriteI32Le(strm, 32, i64ToInt(maxOut));
-                let initRc = c_inflateInit2(strm, -15, c_zlibVersion(), 112);
-                if (initRc != 0) (initRc, intToI64(-1))
+        match c_malloc(allocSz) {
+            None -> Err(IoError("inspectNpz: out of memory allocating header inflate buffer")),
+            Some(outPtr) -> {
+                let (rc, totalOutEnd) = withAlloca(112, (strm) -> {
+                    let z = cell 0;
+                    while (@z < 112) {
+                        scopedPtrSetByte(strm, @z, 0);
+                        z <- @z + 1
+                    };
+                    scopedPtrWriteI64Le(strm, intToI64(0), ptrToInt(srcPtr));
+                    scopedPtrWriteI32Le(strm, 8, i64ToInt(compSize));
+                    scopedPtrWriteI64Le(strm, intToI64(24), ptrToInt(outPtr));
+                    scopedPtrWriteI32Le(strm, 32, i64ToInt(maxOut));
+                    let initRc = c_inflateInit2(strm, -15, c_zlibVersion(), 112);
+                    if (initRc != 0) (initRc, intToI64(-1))
+                    else {
+                        let infRc = c_inflate(strm, 0); // Z_NO_FLUSH = 0
+                        let tOut = scopedPtrReadI64Le(strm, intToI64(40));
+                        let _ = c_inflateEnd(strm);
+                        (infRc, tOut)
+                    }
+                });
+                if ((rc == 0 || rc == 1) && totalOutEnd >= intToI64(0)) Ok((outPtr, totalOutEnd))
                 else {
-                    let infRc = c_inflate(strm, 0); // Z_NO_FLUSH = 0
-                    let tOut = scopedPtrReadI64Le(strm, intToI64(40));
-                    let _ = c_inflateEnd(strm);
-                    (infRc, tOut)
+                    c_free(outPtr);
+                    Err(InvalidNpy("inspectNpz: zlib raw deflate header probe failed (rc=" + intToStr(rc) + ")"))
                 }
-            });
-            if ((rc == 0 || rc == 1) && totalOutEnd >= intToI64(0)) Ok((outPtr, totalOutEnd))
-            else {
-                c_free(outPtr);
-                Err(InvalidNpy("inspectNpz: zlib raw deflate header probe failed (rc=" + intToStr(rc) + ")"))
-            }
+            },
         }
     }
 }
@@ -793,6 +795,24 @@ def locateNpzMember(mm: Mmap, path: String, member: String): Result (ZipEntry, I
     }
 }
 
+def npyHeaderExceedsPrefix(bufPtr: Ptr, pLen: Int64): Bool =
+    if (pLen < intToI64(10)) false
+    else if (ptrByteAt(bufPtr, 0) != 147 || ptrByteAt(bufPtr, 1) != 78 || ptrByteAt(bufPtr, 2) != 85 ||
+             ptrByteAt(bufPtr, 3) != 77 || ptrByteAt(bufPtr, 4) != 80 || ptrByteAt(bufPtr, 5) != 89) false
+    else {
+        let major = ptrByteAt(bufPtr, 6);
+        let minor = ptrByteAt(bufPtr, 7);
+        if (major == 1 && minor == 0) {
+            intToI64(10) + intToI64(ptrByteAt(bufPtr, 8) + ptrByteAt(bufPtr, 9) * 256) > pLen
+        } else if (major == 2 && minor == 0 && pLen >= intToI64(12)) {
+            let b8 = intToI64(ptrByteAt(bufPtr, 8));
+            let b9 = intToI64(ptrByteAt(bufPtr, 9));
+            let b10 = intToI64(ptrByteAt(bufPtr, 10));
+            let b11 = intToI64(ptrByteAt(bufPtr, 11));
+            intToI64(12) + (b8 | (b9 << 8) | (b10 << 16) | (b11 << 24)) > pLen
+        } else false
+    }
+
 /// Inspect the `.npy` header (dtype, shape, Fortran order) of a member inside a `.npz` archive
 /// without decompressing the full payload.
 pub def inspectNpz(path: String, member: String): Result NpyHeader NumErr =
@@ -807,18 +827,15 @@ pub def inspectNpz(path: String, member: String): Result NpyHeader NumErr =
         } else if (e.method == 8) {
             let probeCap = if (e.uncompSize < intToI64(65536)) e.uncompSize else intToI64(65536);
             let (pPtr, pLen) = decompressRawDeflatePrefix(ptrOffset64(mm.ptr, dataPos), e.compSize, probeCap)?;
-            let res = parseNpyFromMem(pPtr, pLen);
+            let needMore = probeCap < e.uncompSize && npyHeaderExceedsPrefix(pPtr, pLen);
+            let res = if (needMore) Err(InvalidNpy("header exceeds prefix")) else parseNpyFromMem(pPtr, pLen);
             c_free(pPtr);
-            match res {
-                Ok(h) -> Ok(h),
-                Err(_) ->
-                    if (probeCap < e.uncompSize) {
-                        let fullPtr = decompressRawDeflateToPtr(ptrOffset64(mm.ptr, dataPos), e.compSize, e.uncompSize)?;
-                        let fullRes = parseNpyFromMem(fullPtr, e.uncompSize);
-                        c_free(fullPtr);
-                        fullRes
-                    } else res,
-            }
+            if (needMore) {
+                let fullPtr = decompressRawDeflateToPtr(ptrOffset64(mm.ptr, dataPos), e.compSize, e.uncompSize)?;
+                let fullRes = parseNpyFromMem(fullPtr, e.uncompSize);
+                c_free(fullPtr);
+                fullRes
+            } else res
         } else {
             Err(InvalidNpy("inspectNpz: unsupported ZIP compression method " + intToStr(e.method)))
         }
