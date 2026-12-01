@@ -10,6 +10,7 @@
 //   wrapped in `Result _ NumErr` — never untyped tuples or silent NaNs.
 // - All workspace queries check `INFO` and 32-bit LP64 representability.
 
+use std.math.{sqrt}
 use std.str.{intToStr}
 use num.dtype.{
     NumErr, ShapeMismatch, RankMismatch, SingularMatrix, NotPositiveDefinite,
@@ -177,6 +178,13 @@ pub data Svd {
 /// Minimum-norm least-squares solution (`min ||A x - b||_2`).
 pub data Lstsq {
     coef: NdArray Float,
+    rank: Int,
+}
+
+/// Ordinary least-squares regression result with residuals (`residuals == y - X @ coef`).
+pub data OlsResid {
+    coef: NdArray Float,
+    residuals: NdArray Float,
     rank: Int,
 }
 
@@ -898,6 +906,63 @@ pub def lstsq(a: NdArray Float, b: NdArray Float): Result Lstsq NumErr = {
                 }
             }
         }
+    }
+}
+
+/// Ordinary least-squares regression returning coefficients, residuals (`y - X @ coef`), and effective rank.
+pub def olsResid(x: NdArray Float, y: NdArray Float): Result OlsResid NumErr = {
+    let sol = lstsq(x, y)?;
+    let pred = matvec(x, sol.coef)?;
+    let m = immArrayGet(y.shape, 0);
+    let cy = contiguous(y);
+    let resOut: MutNdArray Float = mutUninit([m])?;
+    withForeignPtr(resOut.buf, (pd) ->
+        withForeignPtr(cy.buf, (py) ->
+            withForeignPtr(pred.buf, (pp) -> {
+                let i = cell 0;
+                while (@i < m) {
+                    let off = intToI64(@i) * intToI64(8);
+                    scopedPtrWriteF64Le64(pd, off, scopedPtrReadF64Le64(py, off) - scopedPtrReadF64Le64(pp, off));
+                    i <- @i + 1
+                }
+            })
+        )
+    );
+    Ok(OlsResid { coef: sol.coef, residuals: unsafeFreeze(resOut), rank: sol.rank })
+}
+
+/// Symmetric positive-semidefinite matrix square root via eigendecomposition (`eigh`).
+/// Clamps eigenvalues below finite `eigFloor >= 0.0` and returns `R` (`[n, n]`) such that
+/// `R @ R^T == V @ diag(max(evals, eigFloor)) @ V^T`.
+pub def psdSqrt(cov: NdArray Float, eigFloor: Float): Result (NdArray Float) NumErr = {
+    if (!isFinite64(eigFloor) || eigFloor < 0.0) {
+        Err(InvalidArgument("psdSqrt: eigFloor must be finite and >= 0.0"))
+    } else {
+        let eig = eigh(cov)?;
+        let n = immArrayGet(eig.values.shape, 0);
+        let out: MutNdArray Float = mutUninit([n, n])?;
+        let n64 = intToI64(n);
+        withForeignPtr(out.buf, (pd) ->
+            withForeignPtr(eig.vectors.buf, (pv) ->
+                withForeignPtr(eig.values.buf, (pw) -> {
+                    let c = cell 0;
+                    while (@c < n) {
+                        let c64 = intToI64(@c);
+                        let ev = scopedPtrReadF64Le64(pw, c64 * intToI64(8));
+                        let clamped = if (ev > eigFloor) ev else eigFloor;
+                        let s = sqrt(clamped);
+                        let r = cell 0;
+                        while (@r < n) {
+                            let off = (intToI64(@r) * n64 + c64) * intToI64(8);
+                            scopedPtrWriteF64Le64(pd, off, scopedPtrReadF64Le64(pv, off) * s);
+                            r <- @r + 1
+                        };
+                        c <- @c + 1
+                    }
+                })
+            )
+        );
+        Ok(unsafeFreeze(out))
     }
 }
 

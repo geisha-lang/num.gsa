@@ -21,7 +21,7 @@ pub use num.array.{
     ndim, size, len, lenChecked, dim, shapeList, isContiguous, formatShape,
     mutFull, mutZeros, mutUninit, mutGetFlat, mutSetFlat, mutSet2d,
     freeze, thaw, contiguous,
-    full, zeros, ones, fullNan, fromList, vec, mat, arange, linspace, eye, fromFn2d,
+    full, zeros, ones, fullNan, fromList, fromMutArray, toMutArray, vec, mat, arange, linspace, eye, fromFn2d,
     toFloat64, toFloat32,
     get1, get2, getAt, toList,
     reshape, transpose2d, sliceAxis, sliceAxisStep, row, col, diagView
@@ -37,21 +37,22 @@ pub use num.ops.{
 }
 
 pub use num.linalg.{
-    BlasFloat, Cholesky, Eigh, Svd, Lstsq,
+    BlasFloat, Cholesky, Eigh, Svd, Lstsq, OlsResid,
     matmul, matvec, gramMatrix, blasDot,
-    solve, solveSpd, cholesky, choleskySolve, eigh, svd, lstsq, ridge, det, inv
+    solve, solveSpd, cholesky, choleskySolve, eigh, svd, lstsq, olsResid, psdSqrt, ridge, det, inv
 }
 
 pub use num.stats.{
     nanCount, nanSum, nanMean, nanVar, nanStd, nanMin, nanMax,
     sort, argsort, quantile, median,
-    rank, pctRank, corr, rankCorr,
+    rank, pctRank, corr, rankCorr, covMatrix, corrMatrix,
     demeanRows, zscoreRows, pctRankRows,
-    shift1d, rollingMean1d, rollingStd1d, ewmMean1d
+    shift1d, rollingMean1d, rollingStd1d, ewmMean1d, rollingCorr1d, rollingRank1d,
+    shift2d, pctChange2d, rollingMean2d, rollingStd2d, ewmMean2d
 }
 
 pub use num.npy.{
-    NpyHeader, inspectNpy, loadNpy, saveNpy
+    NpyHeader, inspectNpy, loadNpy, saveNpy, listNpz, loadNpz
 }
 
 /// Pipe operator for clean left-to-right numerical pipelines.

@@ -463,11 +463,83 @@ def testNpyRoundtrip(): Void = {
     ()
 }
 
+def testV02Features(): Void = {
+    // 1. fromMutArray / toMutArray
+    let ma = arrayNew(4, 0.0);
+    arraySet(ma, 0, 1.5);
+    arraySet(ma, 1, 2.5);
+    arraySet(ma, 2, 3.5);
+    arraySet(ma, 3, 4.5);
+    let nd = expectOk(fromMutArray(ma, 3));
+    assert(len(nd) == 3);
+    assert(approx(expectOk(get1(nd, 2)), 3.5, 1.0e-12));
+    assert(expectErr(fromMutArray(ma, 5)));
+    let maBack = expectOk(toMutArray(nd));
+    assert(arrayLen(maBack) == 3);
+    assert(approx(arrayGet(maBack, 1), 2.5, 1.0e-12));
+
+    // 2. olsResid & psdSqrt
+    let xMat = expectOk(mat([[1.0, 0.0], [0.0, 1.0], [1.0, 1.0], [2.0, 1.0]]));
+    let yVec = vec([2.0, -3.0, -0.5, 1.0]);
+    let ols = expectOk(olsResid(xMat, yVec));
+    assert(ols.rank == 2);
+    // Residuals orthogonal to columns of X: X^T r == 0
+    let xtr = expectOk(matvec(expectOk(transpose2d(xMat)), ols.residuals));
+    assert(approx(expectOk(get1(xtr, 0)), 0.0, 1.0e-10));
+    assert(approx(expectOk(get1(xtr, 1)), 0.0, 1.0e-10));
+
+    let sym = expectOk(mat([[4.0, 2.0], [2.0, 4.0]]));
+    let root = expectOk(psdSqrt(sym, 1.0e-12));
+    let recon = expectOk(matmul(root, expectOk(transpose2d(root))));
+    assert(approx(expectOk(get2(recon, 0, 0)), 4.0, 1.0e-10));
+    assert(approx(expectOk(get2(recon, 0, 1)), 2.0, 1.0e-10));
+    assert(approx(expectOk(get2(recon, 1, 1)), 4.0, 1.0e-10));
+    assert(expectErr(psdSqrt(sym, -1.0)));
+
+    // 3. rollingCorr1d, rollingRank1d, covMatrix, corrMatrix
+    let rx = vec([1.0, 2.0, 3.0, 4.0, 5.0]);
+    let ry = vec([2.0, 4.0, 6.0, 8.0, 10.0]);
+    let rc = expectOk(rollingCorr1d(rx, ry, 3, 2));
+    assert(isNan64(expectOk(get1(rc, 0))));
+    assert(approx(expectOk(get1(rc, 2)), 1.0, 1.0e-12));
+
+    let rr = expectOk(rollingRank1d(vec([10.0, 30.0, 20.0, 20.0]), 3, 2));
+    assert(isNan64(expectOk(get1(rr, 0))));
+    assert(approx(expectOk(get1(rr, 1)), 1.0, 1.0e-12));
+    assert(approx(expectOk(get1(rr, 2)), 2.0 / 3.0, 1.0e-12));
+    assert(approx(expectOk(get1(rr, 3)), 1.5 / 3.0, 1.0e-12));
+
+    let obs = expectOk(mat([[1.0, 2.0], [2.0, 4.0], [3.0, 6.0]]));
+    let cm = expectOk(covMatrix(obs, Sample));
+    assert(approx(expectOk(get2(cm, 0, 0)), 1.0, 1.0e-12));
+    assert(approx(expectOk(get2(cm, 0, 1)), 2.0, 1.0e-12));
+    assert(approx(expectOk(get2(cm, 1, 1)), 4.0, 1.0e-12));
+    let crm = expectOk(corrMatrix(obs));
+    assert(approx(expectOk(get2(crm, 0, 1)), 1.0, 1.0e-12));
+
+    // 4. 2D panel time-series ops
+    let pnl = expectOk(mat([[1.0, 10.0], [2.0, 20.0], [4.0, 40.0]]));
+    let sh = expectOk(shift2d(pnl, 1));
+    assert(isNan64(expectOk(get2(sh, 0, 0))));
+    assert(approx(expectOk(get2(sh, 2, 1)), 20.0, 1.0e-12));
+    let pc = expectOk(pctChange2d(pnl, 1));
+    assert(approx(expectOk(get2(pc, 1, 0)), 1.0, 1.0e-12));
+    assert(approx(expectOk(get2(pc, 2, 1)), 1.0, 1.0e-12));
+    let rm2 = expectOk(rollingMean2d(pnl, 2, 2));
+    assert(approx(expectOk(get2(rm2, 1, 0)), 1.5, 1.0e-12));
+    assert(approx(expectOk(get2(rm2, 2, 1)), 30.0, 1.0e-12));
+    let rs2 = expectOk(rollingStd2d(pnl, 2, 2, Pop));
+    assert(approx(expectOk(get2(rs2, 1, 0)), 0.5, 1.0e-12));
+    let em2 = expectOk(ewmMean2d(pnl, 3.0, 1));
+    assert(approx(expectOk(get2(em2, 1, 0)), 1.5, 1.0e-12))
+}
+
 def main(): Void = {
     testArrayViewsAndImmutability();
     testOpsAndBroadcasting();
     testLinalgBlasAndLapack();
     testStatsAndRolling();
     testNpyRoundtrip();
+    testV02Features();
     printLn("num.gsa: all tests passed!")
 }
