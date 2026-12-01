@@ -9,6 +9,7 @@
 //   and automatic v2.0 headers when header length exceeds 65535 bytes.
 // - Supported little-endian dtypes: `<f8`, `<f4`, `<i8`, `<i4`, `|b1`.
 
+use std.option.{Option, Some, None}
 use std.list.{listRev}
 use std.str.{intToStr, parseInt}
 use sys.fs.{Mmap, withMmap, mmapLen, mmapByteAt64}
@@ -22,7 +23,7 @@ use num.array.{
     checkedByteSize, mutUninitShape, unsafeFreeze
 }
 
-extern "fopen" def c_fopen(path: String, mode: String): Ptr
+extern "fopen" def c_fopen(path: String, mode: String): Option Ptr
 extern "fwrite" def c_fwrite(buf: ScopedPtr, size: Int64, count: Int64, stream: Ptr): Int64
 extern "fclose" def c_fclose(stream: Ptr): Int
 
@@ -404,17 +405,18 @@ pub def (NpyCodec a) => saveNpy(path: String, a: NdArray a): Result Void NumErr 
         };
         scopedPtrSetByte(p, prefixLen + dLen + pad, 10)
     });
-    let fp = c_fopen(path, "wb");
-    if (ptrIsNull(fp)) Err(IoError("saveNpy: failed to open " + path))
-    else {
-        let wHdr = c_fwrite(hdrBuf, intToI64(1), intToI64(totalHdr), fp);
-        let payloadBytes = checkedByteSize(ca.numel, ca.elemSize)?;
-        let wBody =
-            if (payloadBytes > intToI64(0)) c_fwrite(ca.buf, intToI64(1), payloadBytes, fp)
-            else intToI64(0);
-        let closeRc = c_fclose(fp);
-        if (wHdr != intToI64(totalHdr) || wBody != payloadBytes || closeRc != 0) {
-            Err(IoError("saveNpy: write or flush failed for " + path))
-        } else Ok(())
+    match c_fopen(path, "wb") {
+        None -> Err(IoError("saveNpy: failed to open " + path)),
+        Some(fp) -> {
+            let wHdr = c_fwrite(hdrBuf, intToI64(1), intToI64(totalHdr), fp);
+            let payloadBytes = checkedByteSize(ca.numel, ca.elemSize)?;
+            let wBody =
+                if (payloadBytes > intToI64(0)) c_fwrite(ca.buf, intToI64(1), payloadBytes, fp)
+                else intToI64(0);
+            let closeRc = c_fclose(fp);
+            if (wHdr != intToI64(totalHdr) || wBody != payloadBytes || closeRc != 0) {
+                Err(IoError("saveNpy: write or flush failed for " + path))
+            } else Ok(())
+        },
     }
 }
