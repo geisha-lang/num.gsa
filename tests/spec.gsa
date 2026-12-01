@@ -686,6 +686,21 @@ def testV02Features(): Void = {
         [1.0e17, -1.0], [-1.0e17, -1.0], [-1.0e17, 1.0],
     ]));
     assert(approx(expectOk(get2(expectOk(covMatrix(cancel6, Pop)), 0, 1)), 1.0 / 3.0, 1.0e-12));
+    // Astra PR #1 Round 4 regression: orthogonal large rows [(H,0),(-H,0),(0,H),(0,-H),(1,1),(-1,-1)]
+    let ortho100 = expectOk(mat([
+        [1.0000000000000002e100, 0.0], [-1.0000000000000002e100, 0.0],
+        [0.0, 1.0000000000000002e100], [0.0, -1.0000000000000002e100],
+        [1.0, 1.0], [-1.0, -1.0],
+    ]));
+    assert(approx(expectOk(get2(expectOk(covMatrix(ortho100, Pop)), 0, 1)), 1.0 / 3.0, 1.0e-12));
+    assert(approx(expectOk(get2(expectOk(covMatrix(ortho100, Sample)), 0, 1)), 0.4, 1.0e-12));
+    let ortho308 = expectOk(mat([
+        [1.0e308, 0.0], [-1.0e308, 0.0],
+        [0.0, 1.0e308], [0.0, -1.0e308],
+        [1.0, 1.0], [-1.0, -1.0],
+    ]));
+    assert(approx(expectOk(get2(expectOk(covMatrix(ortho308, Pop)), 0, 1)), 1.0 / 3.0, 1.0e-12));
+    assert(approx(expectOk(get2(expectOk(covMatrix(ortho308, Sample)), 0, 1)), 0.4, 1.0e-12));
 
     // 4. 2D panel time-series ops
     let pnl = expectOk(mat([[1.0, 10.0], [2.0, 20.0], [4.0, 40.0]]));

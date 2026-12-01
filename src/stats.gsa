@@ -13,13 +13,8 @@
 
 use std.math.{sqrt, floor, abs, pow}
 extern noalloc "fma" def c_fma(a: Float, b: Float, c: Float): Float
-
-def applyPow2Scale600(v: Float, expSteps: Int): Float =
-    if (expSteps == 0) v
-    else if (expSteps == 1) v * 4.149515568880993e180
-    else if (expSteps == -1) v * 2.4099198651028841e-181
-    else if (expSteps == 2) (v * 4.149515568880993e180) * 4.149515568880993e180
-    else (v * 2.4099198651028841e-181) * 2.4099198651028841e-181
+extern noalloc "ilogb" def c_ilogb(x: Float): Int
+extern noalloc "ldexp" def c_ldexp(x: Float, exp: Int): Float
 use num.dtype.{
     NumErr, ShapeMismatch, RankMismatch, InvalidArgument, CapacityOverflow,
     Dof, Pop, Sample, Order, Asc, Desc, TieMethod, TieAvg, TieMin, TieFirst,
@@ -1214,23 +1209,16 @@ def pairCovF64(x: NdArray Float, y: NdArray Float, dof: Dof): Float = {
             if (denom <= 0) nan64()
             else if (@maxAbsX == 0.0 || @maxAbsY == 0.0) 0.0
             else {
-                // Bit-exact power-of-2 scaling (2^600 / 2^-600) preserves mantissa & row-order symmetry
+                // Bit-exact power-of-2 mean scaling (2^±512) + per-product ilogb/ldexp normalization
+                // eliminates intermediate overflow/underflow across the entire binary64 range.
                 let expX =
-                    if (@maxAbsX > 1.0e100) 1
-                    else if (@maxAbsX < 1.0e-100) -1
+                    if (@maxAbsX > 1.0e200) 512
+                    else if (@maxAbsX < 1.0e-200) -512
                     else 0;
-                let invX =
-                    if (expX == 1) 2.4099198651028841e-181
-                    else if (expX == -1) 4.149515568880993e180
-                    else 1.0;
                 let expY =
-                    if (@maxAbsY > 1.0e100) 1
-                    else if (@maxAbsY < 1.0e-100) -1
+                    if (@maxAbsY > 1.0e200) 512
+                    else if (@maxAbsY < 1.0e-200) -512
                     else 0;
-                let invY =
-                    if (expY == 1) 2.4099198651028841e-181
-                    else if (expY == -1) 4.149515568880993e180
-                    else 1.0;
                 let sumX = cell 0.0;
                 let compX = cell 0.0;
                 let sumY = cell 0.0;
@@ -1240,14 +1228,14 @@ def pairCovF64(x: NdArray Float, y: NdArray Float, dof: Dof): Float = {
                     let vx = scopedPtrReadF64Le64(px, (x.offset + intToI64(@m) * sx) * intToI64(8));
                     let vy = scopedPtrReadF64Le64(py, (y.offset + intToI64(@m) * sy) * intToI64(8));
                     if (isFinite64(vx) && isFinite64(vy)) {
-                        let xv = vx * invX;
+                        let xv = if (expX == 0) vx else c_ldexp(vx, -expX);
                         let tx = @sumX + xv;
                         let zx = tx - @sumX;
                         let ex = (@sumX - (tx - zx)) + (xv - zx);
                         sumX <- tx;
                         compX <- @compX + ex;
 
-                        let yv = vy * invY;
+                        let yv = if (expY == 0) vy else c_ldexp(vy, -expY);
                         let ty = @sumY + yv;
                         let zy = ty - @sumY;
                         let ey = (@sumY - (ty - zy)) + (yv - zy);
@@ -1261,25 +1249,59 @@ def pairCovF64(x: NdArray Float, y: NdArray Float, dof: Dof): Float = {
                 let mxLo = (c_fma(-mxHi, nF, @sumX) + @compX) / nF;
                 let myHi = @sumY / nF;
                 let myLo = (c_fma(-myHi, nF, @sumY) + @compY) / nF;
-                let acc = cell 0.0;
-                let accComp = cell 0.0;
-                let j = cell 0;
-                while (@j < n) {
-                    let vx = scopedPtrReadF64Le64(px, (x.offset + intToI64(@j) * sx) * intToI64(8));
-                    let vy = scopedPtrReadF64Le64(py, (y.offset + intToI64(@j) * sy) * intToI64(8));
+                // Pass 2a: find maximum true binary exponent among non-zero centered products
+                let hasProd = cell false;
+                let maxPExp = cell (-2147483647);
+                let j0 = cell 0;
+                while (@j0 < n) {
+                    let vx = scopedPtrReadF64Le64(px, (x.offset + intToI64(@j0) * sx) * intToI64(8));
+                    let vy = scopedPtrReadF64Le64(py, (y.offset + intToI64(@j0) * sy) * intToI64(8));
                     if (isFinite64(vx) && isFinite64(vy)) {
-                        let dx = (vx * invX - mxHi) - mxLo;
-                        let dy = (vy * invY - myHi) - myLo;
-                        let prod = dx * dy;
-                        let tp = @acc + prod;
-                        let zp = tp - @acc;
-                        let ep = (@acc - (tp - zp)) + (prod - zp);
-                        acc <- tp;
-                        accComp <- @accComp + ep
+                        let xv = if (expX == 0) vx else c_ldexp(vx, -expX);
+                        let yv = if (expY == 0) vy else c_ldexp(vy, -expY);
+                        let dx = (xv - mxHi) - mxLo;
+                        let dy = (yv - myHi) - myLo;
+                        if (dx != 0.0 && dy != 0.0) {
+                            let pe = c_ilogb(dx) + c_ilogb(dy) + expX + expY;
+                            if (!@hasProd || pe > @maxPExp) {
+                                hasProd <- true;
+                                maxPExp <- pe
+                            } else ()
+                        } else ()
                     } else ();
-                    j <- @j + 1
+                    j0 <- @j0 + 1
                 };
-                applyPow2Scale600((@acc + @accComp) / intToFloat(denom), expX + expY)
+                if (!@hasProd) 0.0
+                else {
+                    let refExp = @maxPExp;
+                    let acc = cell 0.0;
+                    let accComp = cell 0.0;
+                    let j = cell 0;
+                    while (@j < n) {
+                        let vx = scopedPtrReadF64Le64(px, (x.offset + intToI64(@j) * sx) * intToI64(8));
+                        let vy = scopedPtrReadF64Le64(py, (y.offset + intToI64(@j) * sy) * intToI64(8));
+                        if (isFinite64(vx) && isFinite64(vy)) {
+                            let xv = if (expX == 0) vx else c_ldexp(vx, -expX);
+                            let yv = if (expY == 0) vy else c_ldexp(vy, -expY);
+                            let dx = (xv - mxHi) - mxLo;
+                            let dy = (yv - myHi) - myLo;
+                            if (dx != 0.0 && dy != 0.0) {
+                                let ex = c_ilogb(dx);
+                                let ey = c_ilogb(dy);
+                                let pm = c_ldexp(dx, -ex) * c_ldexp(dy, -ey);
+                                let shift = (ex + ey + expX + expY) - refExp;
+                                let prod = c_ldexp(pm, shift);
+                                let tp = @acc + prod;
+                                let zp = tp - @acc;
+                                let ep = (@acc - (tp - zp)) + (prod - zp);
+                                acc <- tp;
+                                accComp <- @accComp + ep
+                            } else ()
+                        } else ();
+                        j <- @j + 1
+                    };
+                    c_ldexp((@acc + @accComp) / intToFloat(denom), refExp)
+                }
             }
         })
     )
