@@ -701,6 +701,14 @@ def testV02Features(): Void = {
     ]));
     assert(approx(expectOk(get2(expectOk(covMatrix(ortho308, Pop)), 0, 1)), 1.0 / 3.0, 1.0e-12));
     assert(approx(expectOk(get2(expectOk(covMatrix(ortho308, Sample)), 0, 1)), 0.4, 1.0e-12));
+    // Astra PR #1 Round 5 regression: tiny x huge product alongside H=1e308 in same column
+    let tinyHuge = expectOk(mat([
+        [1.0e308, 0.0], [-1.0e308, 0.0],
+        [2.4099198651028841e-181, 4.149515568880993e180],
+        [-2.4099198651028841e-181, -4.149515568880993e180],
+    ]));
+    assert(approx(expectOk(get2(expectOk(covMatrix(tinyHuge, Pop)), 0, 1)), 0.5, 1.0e-12));
+    assert(approx(expectOk(get2(expectOk(covMatrix(tinyHuge, Sample)), 0, 1)), 2.0 / 3.0, 1.0e-12));
 
     // 4. 2D panel time-series ops
     let pnl = expectOk(mat([[1.0, 10.0], [2.0, 20.0], [4.0, 40.0]]));
