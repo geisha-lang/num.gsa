@@ -26,6 +26,15 @@ use num.array.{
 extern "fopen" def c_fopen(path: String, mode: String): Option Ptr
 extern "fwrite" def c_fwrite(buf: ScopedPtr, size: Int64, count: Int64, stream: Ptr): Int64
 extern "fclose" def c_fclose(stream: Ptr): Int
+extern noalloc "malloc" def c_malloc(sz: Int64): Ptr
+extern noalloc "free" def c_free(p: Ptr): Void
+
+// Direct system zlib (`-lz`) bindings for `.npz` Deflate decompression (LP64 `sizeof(z_stream) == 112`)
+extern "zlibVersion" def c_zlibVersion(): Ptr
+extern "inflateInit2_" def c_inflateInit2(strm: ScopedPtr, windowBits: Int, version: Ptr, streamSize: Int): Int
+extern "inflate" def c_inflate(strm: ScopedPtr, flush: Int): Int
+extern "inflateEnd" def c_inflateEnd(strm: ScopedPtr): Int
+extern noalloc "crc32" def c_crc32(crc: Int64, buf: Ptr, len: Int): Int64
 
 /// Parsed metadata header of a `.npy` file.
 pub data NpyHeader {
@@ -420,3 +429,395 @@ pub def (NpyCodec a) => saveNpy(path: String, a: NdArray a): Result Void NumErr 
         },
     }
 }
+
+// ============================================================================
+// Pure-Geisha `.npz` (ZIP Archive of `.npy` Members) Reader (Stored + Deflate)
+// ============================================================================
+
+data ZipEntry {
+    name: String,
+    method: Int,
+    crc32: Int64,
+    compSize: Int64,
+    uncompSize: Int64,
+    lfhOff: Int64,
+}
+
+def readU16LeMmap(mm: Mmap, off: Int64): Int =
+    mmapByteAt64(mm, off) + mmapByteAt64(mm, off + intToI64(1)) * 256
+
+def readU32LeMmap(mm: Mmap, off: Int64): Int64 = {
+    let b0 = intToI64(mmapByteAt64(mm, off));
+    let b1 = intToI64(mmapByteAt64(mm, off + intToI64(1)));
+    let b2 = intToI64(mmapByteAt64(mm, off + intToI64(2)));
+    let b3 = intToI64(mmapByteAt64(mm, off + intToI64(3)));
+    b0 + b1 * intToI64(256) + b2 * intToI64(65536) + b3 * intToI64(16777216)
+}
+
+def findZipEocd(mm: Mmap): Result Int64 NumErr = {
+    let total = mmapLen(mm);
+    if (total < intToI64(22)) Err(InvalidNpy("file too short to be .npz"))
+    else {
+        let minPos = if (total > intToI64(65557)) total - intToI64(65557) else intToI64(0);
+        let pos = cell (total - intToI64(22));
+        let found = cell intToI64(-1);
+        while (@pos >= minPos && @found < intToI64(0)) {
+            if (mmapByteAt64(mm, @pos) == 80 &&
+                mmapByteAt64(mm, @pos + intToI64(1)) == 75 &&
+                mmapByteAt64(mm, @pos + intToI64(2)) == 5 &&
+                mmapByteAt64(mm, @pos + intToI64(3)) == 6) {
+                let commLen = readU16LeMmap(mm, @pos + intToI64(20));
+                if (@pos + intToI64(22) + intToI64(commLen) == total) {
+                    found <- @pos
+                } else {
+                    pos <- @pos - intToI64(1)
+                }
+            } else {
+                pos <- @pos - intToI64(1)
+            }
+        };
+        if (@found < intToI64(0)) Err(InvalidNpy("missing valid ZIP EOCD signature in .npz"))
+        else Ok(@found)
+    }
+}
+
+def u32MaxVal(): Int64 = (intToI64(1) << 32) - intToI64(1)
+
+def parseZipCentralDir(mm: Mmap): Result (Int64, List ZipEntry) NumErr = {
+    let eocd = findZipEocd(mm)?;
+    let diskNo = readU16LeMmap(mm, eocd + intToI64(4));
+    let cdDisk = readU16LeMmap(mm, eocd + intToI64(6));
+    let nEntriesDisk = readU16LeMmap(mm, eocd + intToI64(8));
+    let nEntries = readU16LeMmap(mm, eocd + intToI64(10));
+    let cdSize = readU32LeMmap(mm, eocd + intToI64(12));
+    let cdOff = readU32LeMmap(mm, eocd + intToI64(16));
+    let u32Max = u32MaxVal();
+    if (diskNo != 0 || cdDisk != 0 || nEntriesDisk != nEntries) {
+        Err(InvalidNpy("multi-disk ZIP archives are not supported"))
+    } else if (nEntries == 65535 || cdSize == u32Max || cdOff == u32Max) {
+        Err(InvalidNpy("ZIP64 central directory is not supported"))
+    } else if (cdOff > eocd || cdSize > eocd - cdOff) {
+        Err(InvalidNpy("ZIP central directory out of bounds"))
+    } else {
+        let cdEnd = cdOff + cdSize;
+        let cur = cell cdOff;
+        let idx = cell 0;
+        let entries = cell Nil;
+        let err = cell None;
+        while (@idx < nEntries && match @err { None -> true, Some(_) -> false }) {
+            if (@cur + intToI64(46) > cdEnd) {
+                err <- Some(InvalidNpy("truncated ZIP central directory in .npz"))
+            } else if (mmapByteAt64(mm, @cur) != 80 || mmapByteAt64(mm, @cur + intToI64(1)) != 75 ||
+                       mmapByteAt64(mm, @cur + intToI64(2)) != 1 || mmapByteAt64(mm, @cur + intToI64(3)) != 2) {
+                err <- Some(InvalidNpy("bad ZIP central directory signature in .npz"))
+            } else {
+                let flags = readU16LeMmap(mm, @cur + intToI64(8));
+                let meth = readU16LeMmap(mm, @cur + intToI64(10));
+                let crc = readU32LeMmap(mm, @cur + intToI64(16));
+                let comp = readU32LeMmap(mm, @cur + intToI64(20));
+                let uncomp = readU32LeMmap(mm, @cur + intToI64(24));
+                let nameLen = readU16LeMmap(mm, @cur + intToI64(28));
+                let extraLen = readU16LeMmap(mm, @cur + intToI64(30));
+                let commLen = readU16LeMmap(mm, @cur + intToI64(32));
+                let diskStart = readU16LeMmap(mm, @cur + intToI64(34));
+                let lfh = readU32LeMmap(mm, @cur + intToI64(42));
+                let entrySize = intToI64(46) + intToI64(nameLen) + intToI64(extraLen) + intToI64(commLen);
+                if ((flags & 1) != 0) {
+                    err <- Some(InvalidNpy("encrypted ZIP members are not supported"))
+                } else if (diskStart != 0) {
+                    err <- Some(InvalidNpy("multi-disk ZIP members are not supported"))
+                } else if (comp == u32Max || uncomp == u32Max || lfh == u32Max) {
+                    err <- Some(InvalidNpy("ZIP64 member metadata is not supported"))
+                } else if (@cur + entrySize > cdEnd) {
+                    err <- Some(InvalidNpy("truncated ZIP entry in .npz"))
+                } else {
+                    let nm = ptrSliceToString(ptrOffset64(mm.ptr, @cur + intToI64(46)), nameLen);
+                    entries <- Cons(ZipEntry {
+                        name: nm,
+                        method: meth,
+                        crc32: crc,
+                        compSize: comp,
+                        uncompSize: uncomp,
+                        lfhOff: lfh,
+                    }, @entries);
+                    cur <- @cur + entrySize;
+                    idx <- @idx + 1
+                }
+            }
+        };
+        match @err {
+            Some(e) -> Err(e),
+            None ->
+                if (@cur != cdEnd) Err(InvalidNpy("trailing unparsed bytes in ZIP central directory"))
+                else Ok((cdOff, listRev(@entries))),
+        }
+    }
+}
+
+/// List all member names inside a `.npz` archive (e.g. `["a.npy", "b.npy"]`).
+pub def listNpz(path: String): Result (List String) NumErr =
+    match withMmap(path, (mm) -> {
+        let (_, entries) = parseZipCentralDir(mm)?;
+        let acc = cell Nil;
+        let cur = cell entries;
+        while (match @cur { Cons(_, _) -> true, Nil -> false }) {
+            match @cur {
+                Cons(e, rest) -> {
+                    acc <- Cons(e.name, @acc);
+                    cur <- rest
+                },
+                Nil -> (),
+            }
+        };
+        Ok(listRev(@acc))
+    }) {
+        Err(msg) -> Err(IoError(msg)),
+        Ok(res) -> res,
+    }
+
+def verifyCrc32(bufPtr: Ptr, byteLen: Int64, expectedCrc: Int64): Result Void NumErr = {
+    let mask = u32MaxVal();
+    let crc = cell intToI64(0);
+    let off = cell intToI64(0);
+    let chunkMax = intToI64(1073741824); // 1 GiB chunks for 32-bit zlib len
+    while (@off < byteLen) {
+        let rem = byteLen - @off;
+        let step = if (rem > chunkMax) chunkMax else rem;
+        crc <- c_crc32(@crc, ptrOffset64(bufPtr, @off), i64ToInt(step)) & mask;
+        off <- @off + step
+    };
+    if (@crc == (expectedCrc & mask)) Ok(())
+    else Err(InvalidNpy("loadNpz: CRC-32 mismatch (corrupted .npz member)"))
+}
+
+def decompressRawDeflateToPtr(srcPtr: Ptr, compSize: Int64, uncompSize: Int64): Result Ptr NumErr = {
+    if (compSize < intToI64(0) || uncompSize < intToI64(0) ||
+        compSize > intToI64(i32MaxVal()) || uncompSize > intToI64(i32MaxVal())) {
+        Err(CapacityOverflow("loadNpz: compressed/uncompressed member exceeds 2 GiB single-chunk deflate limit"))
+    } else {
+        let allocSz = if (uncompSize > intToI64(0)) uncompSize else intToI64(8);
+        let outPtr = c_malloc(allocSz);
+        if (ptrIsNull(outPtr)) Err(IoError("loadNpz: out of memory allocating inflate buffer"))
+        else {
+            let (rc, availInEnd, totalOutEnd) = withAlloca(112, (strm) -> {
+                let z = cell 0;
+                while (@z < 112) {
+                    scopedPtrSetByte(strm, @z, 0);
+                    z <- @z + 1
+                };
+                // LP64 z_stream layout: next_in@0 (8B), avail_in@8 (4B), next_out@24 (8B), avail_out@32 (4B), total_out@40 (8B)
+                scopedPtrWriteI64Le(strm, intToI64(0), ptrToInt(srcPtr));
+                scopedPtrWriteI32Le(strm, 8, i64ToInt(compSize));
+                scopedPtrWriteI64Le(strm, intToI64(24), ptrToInt(outPtr));
+                scopedPtrWriteI32Le(strm, 32, i64ToInt(uncompSize));
+                let initRc = c_inflateInit2(strm, -15, c_zlibVersion(), 112);
+                if (initRc != 0) (initRc, -1, intToI64(-1))
+                else {
+                    let infRc = c_inflate(strm, 4); // Z_FINISH = 4
+                    let aIn = scopedPtrReadI32Le(strm, 8);
+                    let tOut = scopedPtrReadI64Le(strm, intToI64(40));
+                    let _ = c_inflateEnd(strm);
+                    (infRc, aIn, tOut)
+                }
+            });
+            // Z_STREAM_END == 1, full input consumed, exact uncompressed size produced
+            if (rc == 1 && availInEnd == 0 && totalOutEnd == uncompSize) Ok(outPtr)
+            else {
+                c_free(outPtr);
+                Err(InvalidNpy("loadNpz: zlib raw deflate failed or size mismatch (rc=" + intToStr(rc) + ")"))
+            }
+        }
+    }
+}
+
+def parseNpyFromMem(bufPtr: Ptr, totalLen: Int64): Result NpyHeader NumErr = {
+    if (totalLen < intToI64(10)) Err(InvalidNpy("member too short to be .npy"))
+    else {
+        let b0 = ptrByteAt(bufPtr, 0);
+        let b1 = ptrByteAt(bufPtr, 1);
+        let b2 = ptrByteAt(bufPtr, 2);
+        let b3 = ptrByteAt(bufPtr, 3);
+        let b4 = ptrByteAt(bufPtr, 4);
+        let b5 = ptrByteAt(bufPtr, 5);
+        if (b0 != 147 || b1 != 78 || b2 != 85 || b3 != 77 || b4 != 80 || b5 != 89) {
+            Err(InvalidNpy("bad .npy magic bytes inside .npz"))
+        } else {
+            let major = ptrByteAt(bufPtr, 6);
+            let minor = ptrByteAt(bufPtr, 7);
+            if (minor != 0 || (major != 1 && major != 2)) {
+                Err(InvalidNpy("unsupported .npy version " + intToStr(major) + "." + intToStr(minor)))
+            } else {
+                let (hdrStart, hdrLen) =
+                    if (major == 1) {
+                        (intToI64(10), intToI64(ptrByteAt(bufPtr, 8) + ptrByteAt(bufPtr, 9) * 256))
+                    } else {
+                        if (totalLen < intToI64(12)) (intToI64(-1), intToI64(0))
+                        else {
+                            let b8 = intToI64(ptrByteAt(bufPtr, 8));
+                            let b9 = intToI64(ptrByteAt(bufPtr, 9));
+                            let b10 = intToI64(ptrByteAt(bufPtr, 10));
+                            let b11 = intToI64(ptrByteAt(bufPtr, 11));
+                            (intToI64(12), b8 + b9 * intToI64(256) + b10 * intToI64(65536) + b11 * intToI64(16777216))
+                        }
+                    };
+                if (hdrStart < intToI64(0) || hdrLen > intToI64(i32MaxVal()) || hdrLen > totalLen - hdrStart) {
+                    Err(InvalidNpy("truncated or oversized .npy header inside .npz"))
+                } else {
+                    let hdrStr = ptrSliceToString(ptrOffset64(bufPtr, hdrStart), i64ToInt(hdrLen));
+                    let descrStr = extractQuotedAfter(hdrStr, "descr")?;
+                    let dt = parseDescr(descrStr)?;
+                    let fortran = extractBoolAfter(hdrStr, "fortran_order")?;
+                    let shape = extractShapeAfter(hdrStr, "shape")?;
+                    Ok(NpyHeader {
+                        major: major,
+                        minor: minor,
+                        dtype: dt,
+                        fortranOrder: fortran,
+                        shape: shape,
+                        dataOffset: hdrStart + hdrLen,
+                    })
+                }
+            }
+        }
+    }
+}
+
+def (NpyCodec a) => decodeNpyFromMem(bufPtr: Ptr, totalLen: Int64): Result (NdArray a) NumErr = {
+    let z: a = scalarZero();
+    let expectedDt = npyDType(z);
+    let es = scalarBytes(z);
+    let es64 = intToI64(es);
+    let hdr = parseNpyFromMem(bufPtr, totalLen)?;
+    if (hdr.dtype != expectedDt) {
+        Err(DTypeMismatch { expected: expectedDt, actual: hdr.dtype })
+    } else {
+        let (sh, _st, n) = validateShape(hdr.shape)?;
+        let needBytes = checkedByteSize(n, es)?;
+        let availBytes = totalLen - hdr.dataOffset;
+        if (needBytes > availBytes) {
+            Err(InvalidNpy("truncated .npy payload inside .npz"))
+        } else {
+            let out: MutNdArray a = mutUninitShape(sh)?;
+            if (needBytes > intToI64(0)) {
+                if (!hdr.fortranOrder || immArrayLen(sh) <= 1) {
+                    withForeignPtr(out.buf, (pd) -> {
+                        let i = cell intToI64(0);
+                        while (@i < needBytes) {
+                            scopedPtrSetByte(scopedPtrOffset64(pd, @i), 0, ptrByteAt(ptrOffset64(bufPtr, hdr.dataOffset + @i), 0));
+                            i <- @i + intToI64(1)
+                        }
+                    })
+                } else {
+                    let r = immArrayLen(sh);
+                    let colStMut = arrayNew(r, intToI64(1));
+                    let cs = cell intToI64(1);
+                    let k = cell 0;
+                    while (@k < r) {
+                        arraySet(colStMut, @k, @cs);
+                        cs <- @cs * intToI64(immArrayGet(sh, @k));
+                        k <- @k + 1
+                    };
+                    let colSt = arrayFreeze(colStMut);
+                    withForeignPtr(out.buf, (pd) -> {
+                        let flat = cell intToI64(0);
+                        while (@flat < n) {
+                            let rem = cell @flat;
+                            let srcElem = cell intToI64(0);
+                            let ax = cell (r - 1);
+                            while (@ax >= 0) {
+                                let d = intToI64(immArrayGet(sh, @ax));
+                                let coord = if (d > intToI64(0)) @rem % d else intToI64(0);
+                                rem <- if (d > intToI64(0)) @rem / d else intToI64(0);
+                                srcElem <- @srcElem + coord * immArrayGet(colSt, @ax);
+                                ax <- @ax - 1
+                            };
+                            let sByte = hdr.dataOffset + @srcElem * es64;
+                            let dByte = @flat * es64;
+                            let b = cell intToI64(0);
+                            while (@b < es64) {
+                                scopedPtrSetByte(scopedPtrOffset64(pd, dByte + @b), 0, ptrByteAt(ptrOffset64(bufPtr, sByte + @b), 0));
+                                b <- @b + intToI64(1)
+                            };
+                            flat <- @flat + intToI64(1)
+                        }
+                    })
+                }
+            } else ();
+            Ok(unsafeFreeze(out))
+        }
+    }
+}
+
+/// Load a named member from a NumPy `.npz` archive into a statically-typed `NdArray a`.
+/// Exact member name matches take priority over `member + ".npy"`; on duplicate names,
+/// the last matching entry wins (matching NumPy). Verifies local header signature,
+/// exact Stored/Deflate sizes, and ZIP CRC-32.
+pub def (NpyCodec a) => loadNpz(path: String, member: String): Result (NdArray a) NumErr =
+    match withMmap(path, (mm) -> {
+        let (cdOff, entries) = parseZipCentralDir(mm)?;
+        let altName = member + ".npy";
+        let exactMatch: Cell (Option ZipEntry) = cell None;
+        let altMatch: Cell (Option ZipEntry) = cell None;
+        let cur = cell entries;
+        while (match @cur { Cons(_, _) -> true, Nil -> false }) {
+            match @cur {
+                Cons(e, rest) -> {
+                    if (e.name == member) exactMatch <- Some(e)
+                    else if (e.name == altName) altMatch <- Some(e)
+                    else ();
+                    cur <- rest
+                },
+                Nil -> (),
+            }
+        };
+        let chosenOpt = match @exactMatch {
+            Some(e) -> Some(e),
+            None -> @altMatch,
+        };
+        match chosenOpt {
+            None -> Err(InvalidNpy("loadNpz: member '" + member + "' not found in " + path)),
+            Some(e) ->
+                if (e.lfhOff + intToI64(30) > cdOff) Err(InvalidNpy("loadNpz: truncated local file header"))
+                else if (mmapByteAt64(mm, e.lfhOff) != 80 || mmapByteAt64(mm, e.lfhOff + intToI64(1)) != 75 ||
+                         mmapByteAt64(mm, e.lfhOff + intToI64(2)) != 3 || mmapByteAt64(mm, e.lfhOff + intToI64(3)) != 4) {
+                    Err(InvalidNpy("loadNpz: bad ZIP local file header signature"))
+                } else {
+                    let lFlags = readU16LeMmap(mm, e.lfhOff + intToI64(6));
+                    let lMethod = readU16LeMmap(mm, e.lfhOff + intToI64(8));
+                    let lNameLen = readU16LeMmap(mm, e.lfhOff + intToI64(26));
+                    let lExtraLen = readU16LeMmap(mm, e.lfhOff + intToI64(28));
+                    let nameEnd = e.lfhOff + intToI64(30) + intToI64(lNameLen);
+                    let dataPos = nameEnd + intToI64(lExtraLen);
+                    if ((lFlags & 1) != 0) {
+                        Err(InvalidNpy("loadNpz: encrypted local member is not supported"))
+                    } else if (lMethod != e.method) {
+                        Err(InvalidNpy("loadNpz: local header method does not match central directory"))
+                    } else if (nameEnd > cdOff || dataPos > cdOff || e.compSize > cdOff - dataPos) {
+                        Err(InvalidNpy("loadNpz: local member exceeds central directory boundary"))
+                    } else if (ptrSliceToString(ptrOffset64(mm.ptr, e.lfhOff + intToI64(30)), lNameLen) != e.name) {
+                        Err(InvalidNpy("loadNpz: local header filename does not match central directory"))
+                    } else if (e.method == 0) {
+                        if (e.compSize != e.uncompSize) {
+                            Err(InvalidNpy("loadNpz: Stored member compSize != uncompSize"))
+                        } else {
+                            let payloadPtr = ptrOffset64(mm.ptr, dataPos);
+                            let _ = verifyCrc32(payloadPtr, e.compSize, e.crc32)?;
+                            decodeNpyFromMem(payloadPtr, e.compSize)
+                        }
+                    } else if (e.method == 8) {
+                        let rawPtr = decompressRawDeflateToPtr(ptrOffset64(mm.ptr, dataPos), e.compSize, e.uncompSize)?;
+                        let decoded = match verifyCrc32(rawPtr, e.uncompSize, e.crc32) {
+                            Err(ce) -> Err(ce),
+                            Ok(_) -> decodeNpyFromMem(rawPtr, e.uncompSize),
+                        };
+                        c_free(rawPtr);
+                        decoded
+                    } else {
+                        Err(InvalidNpy("loadNpz: unsupported ZIP compression method " + intToStr(e.method)))
+                    }
+                },
+        }
+    }) {
+        Err(msg) -> Err(IoError(msg)),
+        Ok(res) -> res,
+    }

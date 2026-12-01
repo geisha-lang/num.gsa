@@ -520,6 +520,42 @@ pub def (Scalar a) => vec(xs: List a): NdArray a = {
     }
 }
 
+/// Construct a 1D `NdArray a` from the first `n` elements of a `MutArray a` (bounds-checked).
+pub def (Scalar a) => fromMutArray(arr: MutArray a, n: Int): Result (NdArray a) NumErr = {
+    let cap = arrayLen(arr);
+    if (n < 0 || n > cap) {
+        Err(IndexOutOfBounds { index: intToI64(n), dim: intToI64(cap) })
+    } else {
+        let m: MutNdArray a = mutUninit([n])?;
+        let es64 = intToI64(m.elemSize);
+        withForeignPtr(m.buf, (p) -> {
+            let i = cell 0;
+            while (@i < n) {
+                scalarWriteLe(p, intToI64(@i) * es64, arrayGet(arr, @i));
+                i <- @i + 1
+            }
+        });
+        Ok(unsafeFreeze(m))
+    }
+}
+
+/// Copy any `NdArray a` in logical row-major order into a flat `MutArray a`.
+pub def (Scalar a) => toMutArray(a: NdArray a): Result (MutArray a) NumErr = {
+    let n = lenChecked(a)?;
+    let z: a = scalarZero();
+    let out = arrayNew(n, z);
+    let es64 = intToI64(a.elemSize);
+    withForeignPtr(a.buf, (p) -> {
+        let i = cell 0;
+        while (@i < n) {
+            let v: a = scalarReadLe(p, logicalToElemOffset(a, intToI64(@i)) * es64);
+            arraySet(out, @i, v);
+            i <- @i + 1
+        }
+    });
+    Ok(out)
+}
+
 /// Construct a 2D `NdArray a` from a list of equal-length rows.
 pub def (Scalar a) => mat(rows: List (List a)): Result (NdArray a) NumErr = match rows {
     Nil -> zeros([0, 0]),

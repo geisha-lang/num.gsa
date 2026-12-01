@@ -10,6 +10,7 @@
 //   wrapped in `Result _ NumErr` — never untyped tuples or silent NaNs.
 // - All workspace queries check `INFO` and 32-bit LP64 representability.
 
+use std.math.{sqrt}
 use std.str.{intToStr}
 use num.dtype.{
     NumErr, ShapeMismatch, RankMismatch, SingularMatrix, NotPositiveDefinite,
@@ -177,6 +178,13 @@ pub data Svd {
 /// Minimum-norm least-squares solution (`min ||A x - b||_2`).
 pub data Lstsq {
     coef: NdArray Float,
+    rank: Int,
+}
+
+/// Ordinary least-squares regression result with residuals (`residuals == y - X @ coef`).
+pub data OlsResid {
+    coef: NdArray Float,
+    residuals: NdArray Float,
     rank: Int,
 }
 
@@ -896,6 +904,102 @@ pub def lstsq(a: NdArray Float, b: NdArray Float): Result Lstsq NumErr = {
                 } else {
                     Err(InvalidArgument("lstsq: illegal LAPACK argument " + intToStr(0 - info)))
                 }
+            }
+        }
+    }
+}
+
+/// Ordinary least-squares regression returning coefficients, residuals (`y - X @ coef`), and effective rank.
+pub def olsResid(x: NdArray Float, y: NdArray Float): Result OlsResid NumErr = {
+    let sol = lstsq(x, y)?;
+    let pred = matvec(x, sol.coef)?;
+    let m = immArrayGet(y.shape, 0);
+    let cy = contiguous(y);
+    let resOut: MutNdArray Float = mutUninit([m])?;
+    withForeignPtr(resOut.buf, (pd) ->
+        withForeignPtr(cy.buf, (py) ->
+            withForeignPtr(pred.buf, (pp) -> {
+                let i = cell 0;
+                while (@i < m) {
+                    let off = intToI64(@i) * intToI64(8);
+                    scopedPtrWriteF64Le64(pd, off, scopedPtrReadF64Le64(py, off) - scopedPtrReadF64Le64(pp, off));
+                    i <- @i + 1
+                }
+            })
+        )
+    );
+    Ok(OlsResid { coef: sol.coef, residuals: unsafeFreeze(resOut), rank: sol.rank })
+}
+
+/// Symmetric positive-semidefinite covariance factor via eigendecomposition (`eigh`).
+/// Reads the upper triangle of symmetric `cov`, clamps eigenvalues below finite
+/// `eigFloor >= 0.0`, and returns factor `R` (`[n, n]`) such that
+/// `R @ R^T == V @ diag(max(evals, eigFloor)) @ V^T`.
+/// Rejects non-finite input entries or non-finite eigenvalues with `InvalidArgument`.
+pub def psdFactor(cov: NdArray Float, eigFloor: Float): Result (NdArray Float) NumErr = {
+    if (!isFinite64(eigFloor) || eigFloor < 0.0) {
+        Err(InvalidArgument("psdFactor: eigFloor must be finite and >= 0.0"))
+    } else if (immArrayLen(cov.shape) != 2) {
+        Err(RankMismatch { expected: 2, actual: immArrayLen(cov.shape) })
+    } else {
+        let rows = immArrayGet(cov.shape, 0);
+        let cols = immArrayGet(cov.shape, 1);
+        if (rows != cols) {
+            Err(ShapeMismatch("psdFactor: matrix must be square, got " + formatShape(cov.shape)))
+        } else {
+            // Verify upper triangle of `cov` is finite before calling LAPACK
+            let rs = immArrayGet(cov.strides, 0);
+            let cs = immArrayGet(cov.strides, 1);
+            let allFinite = withForeignPtr(cov.buf, (pm) -> {
+                let ok = cell true;
+                let r = cell 0;
+                while (@r < rows && @ok) {
+                    let r64 = intToI64(@r);
+                    let c = cell @r;
+                    while (@c < cols && @ok) {
+                        let v = scopedPtrReadF64Le64(pm, (cov.offset + r64 * rs + intToI64(@c) * cs) * intToI64(8));
+                        if (!isFinite64(v)) ok <- false else ();
+                        c <- @c + 1
+                    };
+                    r <- @r + 1
+                };
+                @ok
+            });
+            if (!allFinite) {
+                Err(InvalidArgument("psdFactor: input matrix contains non-finite entries"))
+            } else {
+                let eig = eigh(cov)?;
+                let n = immArrayGet(eig.values.shape, 0);
+                let out: MutNdArray Float = mutUninit([n, n])?;
+                let n64 = intToI64(n);
+                let badEig = withForeignPtr(out.buf, (pd) ->
+                    withForeignPtr(eig.vectors.buf, (pv) ->
+                        withForeignPtr(eig.values.buf, (pw) -> {
+                            let bad = cell false;
+                            let c = cell 0;
+                            while (@c < n && !@bad) {
+                                let c64 = intToI64(@c);
+                                let ev = scopedPtrReadF64Le64(pw, c64 * intToI64(8));
+                                if (!isFinite64(ev)) {
+                                    bad <- true
+                                } else {
+                                    let clamped = if (ev > eigFloor) ev else eigFloor;
+                                    let s = sqrt(clamped);
+                                    let r = cell 0;
+                                    while (@r < n) {
+                                        let off = (intToI64(@r) * n64 + c64) * intToI64(8);
+                                        scopedPtrWriteF64Le64(pd, off, scopedPtrReadF64Le64(pv, off) * s);
+                                        r <- @r + 1
+                                    };
+                                    c <- @c + 1
+                                }
+                            };
+                            @bad
+                        })
+                    )
+                );
+                if (badEig) Err(InvalidArgument("psdFactor: non-finite eigenvalue"))
+                else Ok(unsafeFreeze(out))
             }
         }
     }
