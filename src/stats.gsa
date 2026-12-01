@@ -12,6 +12,14 @@
 //   though extreme cross-track subnormal cancellation beyond 2^512 dynamic range can still underflow).
 
 use std.math.{sqrt, floor, abs, pow}
+extern noalloc "fma" def c_fma(a: Float, b: Float, c: Float): Float
+
+def applyPow2Scale600(v: Float, expSteps: Int): Float =
+    if (expSteps == 0) v
+    else if (expSteps == 1) v * 4.149515568880993e180
+    else if (expSteps == -1) v * 2.4099198651028841e-181
+    else if (expSteps == 2) (v * 4.149515568880993e180) * 4.149515568880993e180
+    else (v * 2.4099198651028841e-181) * 2.4099198651028841e-181
 use num.dtype.{
     NumErr, ShapeMismatch, RankMismatch, InvalidArgument, CapacityOverflow,
     Dof, Pop, Sample, Order, Asc, Desc, TieMethod, TieAvg, TieMin, TieFirst,
@@ -1024,18 +1032,26 @@ pub def rollingStd1d(a: NdArray Float, window: Int, minPeriods: Int, dof: Dof): 
                             };
                             let nF = intToFloat(@cnt);
                             let muHi = @s / nF;
-                            let muLo = @sc / nF;
+                            let rem = c_fma(-muHi, nF, @s);
+                            let muLo = (rem + @sc) / nF;
                             let ss = cell 0.0;
+                            let ssComp = cell 0.0;
                             let k = cell lo;
                             while (@k <= @i) {
                                 let v = scopedPtrReadF64Le64(ps, (a.offset + intToI64(@k) * st) * intToI64(8));
                                 if (isFinite64(v)) {
                                     let d = (v * invScale - muHi) - muLo;
-                                    ss <- @ss + d * d
+                                    let p = d * d;
+                                    let t = @ss + p;
+                                    let z = t - @ss;
+                                    let e = (@ss - (t - z)) + (p - z);
+                                    ss <- t;
+                                    ssComp <- @ssComp + e
                                 } else ();
                                 k <- @k + 1
                             };
-                            scale * sqrt(@ss / intToFloat(denom))
+                            let tot = @ss + @ssComp;
+                            scale * sqrt((if (tot < 0.0) 0.0 else tot) / intToFloat(denom))
                         };
                     scopedPtrWriteF64Le64(pd, intToI64(@i) * intToI64(8), ov);
                     i <- @i + 1
@@ -1199,21 +1215,21 @@ def pairCovF64(x: NdArray Float, y: NdArray Float, dof: Dof): Float = {
             else if (@maxAbsX == 0.0 || @maxAbsY == 0.0) 0.0
             else {
                 // Bit-exact power-of-2 scaling (2^600 / 2^-600) preserves mantissa & row-order symmetry
+                let expX =
+                    if (@maxAbsX > 1.0e100) 1
+                    else if (@maxAbsX < 1.0e-100) -1
+                    else 0;
                 let invX =
-                    if (@maxAbsX > 1.0e100) 2.4099198651028841e-181
-                    else if (@maxAbsX < 1.0e-100) 4.149515568880993e180
+                    if (expX == 1) 2.4099198651028841e-181
+                    else if (expX == -1) 4.149515568880993e180
                     else 1.0;
-                let scX =
-                    if (@maxAbsX > 1.0e100) 4.149515568880993e180
-                    else if (@maxAbsX < 1.0e-100) 2.4099198651028841e-181
-                    else 1.0;
+                let expY =
+                    if (@maxAbsY > 1.0e100) 1
+                    else if (@maxAbsY < 1.0e-100) -1
+                    else 0;
                 let invY =
-                    if (@maxAbsY > 1.0e100) 2.4099198651028841e-181
-                    else if (@maxAbsY < 1.0e-100) 4.149515568880993e180
-                    else 1.0;
-                let scY =
-                    if (@maxAbsY > 1.0e100) 4.149515568880993e180
-                    else if (@maxAbsY < 1.0e-100) 2.4099198651028841e-181
+                    if (expY == 1) 2.4099198651028841e-181
+                    else if (expY == -1) 4.149515568880993e180
                     else 1.0;
                 let sumX = cell 0.0;
                 let compX = cell 0.0;
@@ -1242,10 +1258,11 @@ def pairCovF64(x: NdArray Float, y: NdArray Float, dof: Dof): Float = {
                 };
                 let nF = intToFloat(@cnt);
                 let mxHi = @sumX / nF;
-                let mxLo = @compX / nF;
+                let mxLo = (c_fma(-mxHi, nF, @sumX) + @compX) / nF;
                 let myHi = @sumY / nF;
-                let myLo = @compY / nF;
+                let myLo = (c_fma(-myHi, nF, @sumY) + @compY) / nF;
                 let acc = cell 0.0;
+                let accComp = cell 0.0;
                 let j = cell 0;
                 while (@j < n) {
                     let vx = scopedPtrReadF64Le64(px, (x.offset + intToI64(@j) * sx) * intToI64(8));
@@ -1253,11 +1270,16 @@ def pairCovF64(x: NdArray Float, y: NdArray Float, dof: Dof): Float = {
                     if (isFinite64(vx) && isFinite64(vy)) {
                         let dx = (vx * invX - mxHi) - mxLo;
                         let dy = (vy * invY - myHi) - myLo;
-                        acc <- @acc + dx * dy
+                        let prod = dx * dy;
+                        let tp = @acc + prod;
+                        let zp = tp - @acc;
+                        let ep = (@acc - (tp - zp)) + (prod - zp);
+                        acc <- tp;
+                        accComp <- @accComp + ep
                     } else ();
                     j <- @j + 1
                 };
-                scX * (scY * (@acc / intToFloat(denom)))
+                applyPow2Scale600((@acc + @accComp) / intToFloat(denom), expX + expY)
             }
         })
     )
