@@ -401,14 +401,38 @@ pub def (Scalar a) => contiguous(a: NdArray a): NdArray a =
             )
         } else if (n > intToI64(0)) {
             let es64 = intToI64(a.elemSize);
+            let r = immArrayLen(a.shape);
             withForeignPtr(dst, (pd) ->
                 withForeignPtr(a.buf, (ps) -> {
-                    let i = cell intToI64(0);
-                    while (@i < n) {
-                        let srcOff = logicalToElemOffset(a, @i) * es64;
-                        let v: a = scalarReadLe(ps, srcOff);
-                        scalarWriteLe(pd, @i * es64, v);
-                        i <- @i + intToI64(1)
+                    if (r == 2) {
+                        let rows = immArrayGet(a.shape, 0);
+                        let cols = immArrayGet(a.shape, 1);
+                        let s0 = immArrayGet(a.strides, 0);
+                        let s1 = immArrayGet(a.strides, 1);
+                        let baseOff = a.offset;
+                        let cols64 = intToI64(cols);
+                        let ri = cell 0;
+                        let ci = cell 0;
+                        while (@ri < rows) {
+                            let rowSrcBase = baseOff + intToI64(@ri) * s0;
+                            let rowDstBase = intToI64(@ri) * cols64;
+                            ci <- 0;
+                            while (@ci < cols) {
+                                let srcOff = (rowSrcBase + intToI64(@ci) * s1) * es64;
+                                let v: a = scalarReadLe(ps, srcOff);
+                                scalarWriteLe(pd, (rowDstBase + intToI64(@ci)) * es64, v);
+                                ci <- @ci + 1
+                            };
+                            ri <- @ri + 1
+                        }
+                    } else {
+                        let i = cell intToI64(0);
+                        while (@i < n) {
+                            let srcOff = logicalToElemOffset(a, @i) * es64;
+                            let v: a = scalarReadLe(ps, srcOff);
+                            scalarWriteLe(pd, @i * es64, v);
+                            i <- @i + intToI64(1)
+                        }
                     }
                 })
             )

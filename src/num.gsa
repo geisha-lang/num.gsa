@@ -52,7 +52,7 @@ pub use num.stats.{
 }
 
 pub use num.npy.{
-    NpyHeader, inspectNpy, loadNpy, saveNpy, listNpz, loadNpz
+    NpyHeader, inspectNpy, loadNpy, saveNpy, listNpz, inspectNpz, loadNpz
 }
 
 /// Pipe operator for clean left-to-right numerical pipelines.

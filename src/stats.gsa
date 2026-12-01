@@ -34,11 +34,14 @@ use num.array.{
 pub def (Scalar a) => nanCount(a: NdArray a): Int64 = {
     let n = a.numel;
     let es64 = intToI64(a.elemSize);
+    let contig = a.contiguous;
+    let baseOff = a.offset;
     withForeignPtr(a.buf, (p) -> {
         let cnt = cell intToI64(0);
         let i = cell intToI64(0);
         while (@i < n) {
-            let v: a = scalarReadLe(p, logicalToElemOffset(a, @i) * es64);
+            let elemOff = if (contig) baseOff + @i else logicalToElemOffset(a, @i);
+            let v: a = scalarReadLe(p, elemOff * es64);
             let f = scalarToFloat64(v);
             if (isFinite64(f)) cnt <- @cnt + intToI64(1) else ();
             i <- @i + intToI64(1)
@@ -51,11 +54,14 @@ pub def (Scalar a) => nanCount(a: NdArray a): Int64 = {
 pub def (Scalar a) => nanSum(a: NdArray a): Float = {
     let n = a.numel;
     let es64 = intToI64(a.elemSize);
+    let contig = a.contiguous;
+    let baseOff = a.offset;
     withForeignPtr(a.buf, (p) -> {
         let acc = cell 0.0;
         let i = cell intToI64(0);
         while (@i < n) {
-            let v: a = scalarReadLe(p, logicalToElemOffset(a, @i) * es64);
+            let elemOff = if (contig) baseOff + @i else logicalToElemOffset(a, @i);
+            let v: a = scalarReadLe(p, elemOff * es64);
             let f = scalarToFloat64(v);
             if (isFinite64(f)) acc <- @acc + f else ();
             i <- @i + intToI64(1)
@@ -68,12 +74,15 @@ pub def (Scalar a) => nanSum(a: NdArray a): Float = {
 pub def (Scalar a) => nanMean(a: NdArray a): Float = {
     let n = a.numel;
     let es64 = intToI64(a.elemSize);
+    let contig = a.contiguous;
+    let baseOff = a.offset;
     withForeignPtr(a.buf, (p) -> {
         let acc = cell 0.0;
         let cnt = cell intToI64(0);
         let i = cell intToI64(0);
         while (@i < n) {
-            let v: a = scalarReadLe(p, logicalToElemOffset(a, @i) * es64);
+            let elemOff = if (contig) baseOff + @i else logicalToElemOffset(a, @i);
+            let v: a = scalarReadLe(p, elemOff * es64);
             let f = scalarToFloat64(v);
             if (isFinite64(f)) {
                 acc <- @acc + f;
@@ -89,6 +98,8 @@ pub def (Scalar a) => nanMean(a: NdArray a): Float = {
 pub def (Scalar a) => nanVar(a: NdArray a, dof: Dof): Float = {
     let n = a.numel;
     let es64 = intToI64(a.elemSize);
+    let contig = a.contiguous;
+    let baseOff = a.offset;
     let mu = nanMean(a);
     if (isNan64(mu)) nan64()
     else {
@@ -97,7 +108,8 @@ pub def (Scalar a) => nanVar(a: NdArray a, dof: Dof): Float = {
             let c = cell intToI64(0);
             let i = cell intToI64(0);
             while (@i < n) {
-                let v: a = scalarReadLe(p, logicalToElemOffset(a, @i) * es64);
+                let elemOff = if (contig) baseOff + @i else logicalToElemOffset(a, @i);
+                let v: a = scalarReadLe(p, elemOff * es64);
                 let f = scalarToFloat64(v);
                 if (isFinite64(f)) {
                     let d = f - mu;
@@ -124,12 +136,15 @@ pub def (Scalar a) => nanStd(a: NdArray a, dof: Dof): Float =
 pub def (Scalar a) => nanMin(a: NdArray a): Option Float = {
     let n = a.numel;
     let es64 = intToI64(a.elemSize);
+    let contig = a.contiguous;
+    let baseOff = a.offset;
     withForeignPtr(a.buf, (p) -> {
         let found = cell false;
         let best = cell 0.0;
         let i = cell intToI64(0);
         while (@i < n) {
-            let v: a = scalarReadLe(p, logicalToElemOffset(a, @i) * es64);
+            let elemOff = if (contig) baseOff + @i else logicalToElemOffset(a, @i);
+            let v: a = scalarReadLe(p, elemOff * es64);
             let f = scalarToFloat64(v);
             if (isFinite64(f)) {
                 if (!@found || f < @best) {
@@ -147,12 +162,15 @@ pub def (Scalar a) => nanMin(a: NdArray a): Option Float = {
 pub def (Scalar a) => nanMax(a: NdArray a): Option Float = {
     let n = a.numel;
     let es64 = intToI64(a.elemSize);
+    let contig = a.contiguous;
+    let baseOff = a.offset;
     withForeignPtr(a.buf, (p) -> {
         let found = cell false;
         let best = cell 0.0;
         let i = cell intToI64(0);
         while (@i < n) {
-            let v: a = scalarReadLe(p, logicalToElemOffset(a, @i) * es64);
+            let elemOff = if (contig) baseOff + @i else logicalToElemOffset(a, @i);
+            let v: a = scalarReadLe(p, elemOff * es64);
             let f = scalarToFloat64(v);
             if (isFinite64(f)) {
                 if (!@found || f > @best) {
