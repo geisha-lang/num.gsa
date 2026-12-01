@@ -39,7 +39,7 @@ pub use num.ops.{
 pub use num.linalg.{
     BlasFloat, Cholesky, Eigh, Svd, Lstsq, OlsResid,
     matmul, matvec, gramMatrix, blasDot,
-    solve, solveSpd, cholesky, choleskySolve, eigh, svd, lstsq, olsResid, psdSqrt, ridge, det, inv
+    solve, solveSpd, cholesky, choleskySolve, eigh, svd, lstsq, olsResid, psdFactor, ridge, det, inv
 }
 
 pub use num.stats.{
