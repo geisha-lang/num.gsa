@@ -748,6 +748,9 @@ def testNpzRoundtrip(): Void = {
         Cons(mName, Nil) -> assert(mName == "weights.npy"),
         _ -> assert(false),
     };
+    let hdrS = expectOk(inspectNpz(pStored, "weights"));
+    assert(hdrS.dtype == F64);
+    assert(!hdrS.fortranOrder);
     let loadedS: NdArray Float = expectOk(loadNpz(pStored, "weights"));
     assert(approx(expectOk(get2(loadedS, 0, 1)), -2.5, 1.0e-12));
     assert(approx(expectOk(get2(loadedS, 1, 0)), 3.75, 1.0e-12));
@@ -756,9 +759,12 @@ def testNpzRoundtrip(): Void = {
     let missing: Result (NdArray Float) NumErr = loadNpz(pStored, "nope");
     assert(expectErr(missing));
 
-    // 2. Valid Deflate (method 8) .npz
+    // 2. Valid Deflate (method 8) .npz + inspectNpz without full inflate
     let (defBytes, defLen) = wrapRawDeflateBlock(npyBytes, npyLen, false);
     writeSingleEntryZip(pDeflate, "arr.npy", 8, defBytes, defLen, npyLen, crc, -1);
+    let hdrD = expectOk(inspectNpz(pDeflate, "arr"));
+    assert(hdrD.dtype == F64);
+    assert(!hdrD.fortranOrder);
     let loadedD: NdArray Float = expectOk(loadNpz(pDeflate, "arr"));
     assert(approx(expectOk(get2(loadedD, 0, 0)), 1.25, 1.0e-12));
     assert(approx(expectOk(get2(loadedD, 1, 1)), 4.0, 1.0e-12));
