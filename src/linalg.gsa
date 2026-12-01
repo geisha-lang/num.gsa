@@ -1,0 +1,1026 @@
+// Zero-C BLAS & LAPACK linear algebra (`num.linalg`).
+//
+// Calls Apple Accelerate (macOS) or OpenBLAS + LAPACK (Linux) directly via
+// `extern noalloc` with `ForeignPtr` -> `ScopedPtr` auto-borrowing.
+//
+// Geisha-idiomatic API:
+// - `concept (Real a) => BlasFloat a` dispatches `matmul`, `matvec`, `gramMatrix`,
+//   and `blasDot` statically for both `Float` (f64) and `Float32` (f32).
+// - Decompositions return named record ADTs (`Cholesky`, `Eigh`, `Svd`, `Lstsq`)
+//   wrapped in `Result _ NumErr` — never untyped tuples or silent NaNs.
+// - All workspace queries check `INFO` and 32-bit LP64 representability.
+
+use std.str.{intToStr}
+use num.dtype.{
+    NumErr, ShapeMismatch, RankMismatch, SingularMatrix, NotPositiveDefinite,
+    ConvergenceFailed, InvalidShape, InvalidArgument, CapacityOverflow,
+    isFinite64, i32MaxVal, Real,
+    scalarZero, scalarOne, scalarReadLe, scalarWriteLe
+}
+use num.array.{
+    NdArray, MutNdArray, contiguous, allocRawBytesChecked, mutUninit, mutZeros,
+    unsafeFreeze, eye, formatShape, checkedByteSize
+}
+
+// ============================================================================
+// Direct CBLAS & Fortran LAPACK `extern noalloc` Bindings (Zero C Glue)
+// ============================================================================
+
+extern noalloc "cblas_dgemm" def c_dgemm(
+    order: Int, transA: Int, transB: Int,
+    m: Int, n: Int, k: Int,
+    alpha: Float, a: ScopedPtr, lda: Int,
+    b: ScopedPtr, ldb: Int,
+    beta: Float, c: ScopedPtr, ldc: Int
+): Void
+
+extern noalloc "cblas_sgemm" def c_sgemm(
+    order: Int, transA: Int, transB: Int,
+    m: Int, n: Int, k: Int,
+    alpha: Float32, a: ScopedPtr, lda: Int,
+    b: ScopedPtr, ldb: Int,
+    beta: Float32, c: ScopedPtr, ldc: Int
+): Void
+
+extern noalloc "cblas_dgemv" def c_dgemv(
+    order: Int, transA: Int,
+    m: Int, n: Int,
+    alpha: Float, a: ScopedPtr, lda: Int,
+    x: ScopedPtr, incX: Int,
+    beta: Float, y: ScopedPtr, incY: Int
+): Void
+
+extern noalloc "cblas_sgemv" def c_sgemv(
+    order: Int, transA: Int,
+    m: Int, n: Int,
+    alpha: Float32, a: ScopedPtr, lda: Int,
+    x: ScopedPtr, incX: Int,
+    beta: Float32, y: ScopedPtr, incY: Int
+): Void
+
+extern noalloc "cblas_dsyrk" def c_dsyrk(
+    order: Int, uplo: Int, trans: Int,
+    n: Int, k: Int,
+    alpha: Float, a: ScopedPtr, lda: Int,
+    beta: Float, c: ScopedPtr, ldc: Int
+): Void
+
+extern noalloc "cblas_ssyrk" def c_ssyrk(
+    order: Int, uplo: Int, trans: Int,
+    n: Int, k: Int,
+    alpha: Float32, a: ScopedPtr, lda: Int,
+    beta: Float32, c: ScopedPtr, ldc: Int
+): Void
+
+extern noalloc "cblas_ddot" def c_ddot(
+    n: Int, x: ScopedPtr, incX: Int, y: ScopedPtr, incY: Int
+): Float
+
+extern noalloc "cblas_sdot" def c_sdot(
+    n: Int, x: ScopedPtr, incX: Int, y: ScopedPtr, incY: Int
+): Float32
+
+// Fortran LAPACK (32-bit LP64 integer ABI)
+
+extern noalloc "dgesv_" def c_dgesv(
+    n: ScopedPtr, nrhs: ScopedPtr,
+    a: ScopedPtr, lda: ScopedPtr,
+    ipiv: ScopedPtr,
+    b: ScopedPtr, ldb: ScopedPtr,
+    info: ScopedPtr
+): Void
+
+extern noalloc "dgetrf_" def c_dgetrf(
+    m: ScopedPtr, n: ScopedPtr,
+    a: ScopedPtr, lda: ScopedPtr,
+    ipiv: ScopedPtr,
+    info: ScopedPtr
+): Void
+
+extern noalloc "dposv_" def c_dposv(
+    uplo: ScopedPtr, n: ScopedPtr, nrhs: ScopedPtr,
+    a: ScopedPtr, lda: ScopedPtr,
+    b: ScopedPtr, ldb: ScopedPtr,
+    info: ScopedPtr
+): Void
+
+extern noalloc "dpotrf_" def c_dpotrf(
+    uplo: ScopedPtr, n: ScopedPtr,
+    a: ScopedPtr, lda: ScopedPtr,
+    info: ScopedPtr
+): Void
+
+extern noalloc "dpotrs_" def c_dpotrs(
+    uplo: ScopedPtr, n: ScopedPtr, nrhs: ScopedPtr,
+    a: ScopedPtr, lda: ScopedPtr,
+    b: ScopedPtr, ldb: ScopedPtr,
+    info: ScopedPtr
+): Void
+
+extern noalloc "dsyevd_" def c_dsyevd(
+    jobz: ScopedPtr, uplo: ScopedPtr, n: ScopedPtr,
+    a: ScopedPtr, lda: ScopedPtr,
+    w: ScopedPtr,
+    work: ScopedPtr, lwork: ScopedPtr,
+    iwork: ScopedPtr, liwork: ScopedPtr,
+    info: ScopedPtr
+): Void
+
+extern noalloc "dgesdd_" def c_dgesdd(
+    jobz: ScopedPtr, m: ScopedPtr, n: ScopedPtr,
+    a: ScopedPtr, lda: ScopedPtr,
+    s: ScopedPtr,
+    u: ScopedPtr, ldu: ScopedPtr,
+    vt: ScopedPtr, ldvt: ScopedPtr,
+    work: ScopedPtr, lwork: ScopedPtr,
+    iwork: ScopedPtr,
+    info: ScopedPtr
+): Void
+
+extern noalloc "dgelsd_" def c_dgelsd(
+    m: ScopedPtr, n: ScopedPtr, nrhs: ScopedPtr,
+    a: ScopedPtr, lda: ScopedPtr,
+    b: ScopedPtr, ldb: ScopedPtr,
+    s: ScopedPtr, rcond: ScopedPtr, rank: ScopedPtr,
+    work: ScopedPtr, lwork: ScopedPtr,
+    iwork: ScopedPtr,
+    info: ScopedPtr
+): Void
+
+// ============================================================================
+// Decomposition Result ADTs (Zero `Mk*` Prefix)
+// ============================================================================
+
+/// Lower-triangular Cholesky factor `L` (`A = L @ L^T`, row-major).
+/// Constructed by `cholesky(a)` (which reads the lower triangle of symmetric `a`).
+pub data Cholesky {
+    factor: NdArray Float,
+}
+
+/// Symmetric eigendecomposition (`A @ vectors == vectors @ diag(values)`).
+/// `values` is `[n]` in ascending order; column `k` of `vectors` `[n, n]` is eigenvector `k`.
+/// Constructed by `eigh(a)` (which reads the upper triangle of symmetric `a`).
+pub data Eigh {
+    values: NdArray Float,
+    vectors: NdArray Float,
+}
+
+/// Thin (economy) Singular Value Decomposition (`A == u @ diag(s) @ vt`).
+/// For `A` of shape `[m, n]` and `k = min(m, n)`:
+/// `u` is `[m, k]`, `s` is `[k]` (descending), `vt` is `[k, n]`.
+pub data Svd {
+    u: NdArray Float,
+    s: NdArray Float,
+    vt: NdArray Float,
+}
+
+/// Minimum-norm least-squares solution (`min ||A x - b||_2`).
+pub data Lstsq {
+    coef: NdArray Float,
+    rank: Int,
+}
+
+// ============================================================================
+// `BlasFloat` Concept: Static Dispatch for `Float` (f64) and `Float32` (f32)
+// ============================================================================
+
+pub concept (Real a) => BlasFloat a {
+    blasGemmRaw: (Bool, Bool, Int, Int, Int, a, ForeignPtr, ForeignPtr, a, ForeignPtr) -> Void
+    blasGemvRaw: (Bool, Int, Int, a, ForeignPtr, ForeignPtr, a, ForeignPtr) -> Void
+    blasSyrkUpperRaw: (Bool, Int, Int, a, ForeignPtr, a, ForeignPtr) -> Void
+    blasDotRaw: (Int, ForeignPtr, ForeignPtr) -> a
+}
+
+pub instance BlasFloat Float {
+    def blasGemmRaw(
+        transA: Bool, transB: Bool, m: Int, n: Int, k: Int,
+        alpha: Float, a: ForeignPtr, b: ForeignPtr, beta: Float, c: ForeignPtr
+    ): Void = {
+        let ta = if (transA) 112 else 111;
+        let tb = if (transB) 112 else 111;
+        let lda = if (transA) m else k;
+        let ldb = if (transB) k else n;
+        c_dgemm(101, ta, tb, m, n, k, alpha, a, lda, b, ldb, beta, c, n)
+    }
+
+    def blasGemvRaw(
+        transA: Bool, m: Int, n: Int,
+        alpha: Float, a: ForeignPtr, x: ForeignPtr, beta: Float, y: ForeignPtr
+    ): Void = {
+        let ta = if (transA) 112 else 111;
+        c_dgemv(101, ta, m, n, alpha, a, n, x, 1, beta, y, 1)
+    }
+
+    def blasSyrkUpperRaw(
+        transA: Bool, n: Int, k: Int,
+        alpha: Float, a: ForeignPtr, beta: Float, c: ForeignPtr
+    ): Void = {
+        let ta = if (transA) 112 else 111;
+        let lda = if (transA) n else k;
+        c_dsyrk(101, 121, ta, n, k, alpha, a, lda, beta, c, n)
+    }
+
+    def blasDotRaw(n: Int, x: ForeignPtr, y: ForeignPtr): Float =
+        c_ddot(n, x, 1, y, 1)
+}
+
+pub instance BlasFloat Float32 {
+    def blasGemmRaw(
+        transA: Bool, transB: Bool, m: Int, n: Int, k: Int,
+        alpha: Float32, a: ForeignPtr, b: ForeignPtr, beta: Float32, c: ForeignPtr
+    ): Void = {
+        let ta = if (transA) 112 else 111;
+        let tb = if (transB) 112 else 111;
+        let lda = if (transA) m else k;
+        let ldb = if (transB) k else n;
+        c_sgemm(101, ta, tb, m, n, k, alpha, a, lda, b, ldb, beta, c, n)
+    }
+
+    def blasGemvRaw(
+        transA: Bool, m: Int, n: Int,
+        alpha: Float32, a: ForeignPtr, x: ForeignPtr, beta: Float32, y: ForeignPtr
+    ): Void = {
+        let ta = if (transA) 112 else 111;
+        c_sgemv(101, ta, m, n, alpha, a, n, x, 1, beta, y, 1)
+    }
+
+    def blasSyrkUpperRaw(
+        transA: Bool, n: Int, k: Int,
+        alpha: Float32, a: ForeignPtr, beta: Float32, c: ForeignPtr
+    ): Void = {
+        let ta = if (transA) 112 else 111;
+        let lda = if (transA) n else k;
+        c_ssyrk(101, 121, ta, n, k, alpha, a, lda, beta, c, n)
+    }
+
+    def blasDotRaw(n: Int, x: ForeignPtr, y: ForeignPtr): Float32 =
+        c_sdot(n, x, 1, y, 1)
+}
+
+// ============================================================================
+// High-Level BLAS Operations (`Float` & `Float32`)
+// ============================================================================
+
+/// Matrix multiplication `A @ B` (`[m, k] @ [k, n] -> [m, n]`).
+pub def (BlasFloat a) => matmul(a: NdArray a, b: NdArray a): Result (NdArray a) NumErr = {
+    if (immArrayLen(a.shape) != 2) Err(RankMismatch { expected: 2, actual: immArrayLen(a.shape) })
+    else if (immArrayLen(b.shape) != 2) Err(RankMismatch { expected: 2, actual: immArrayLen(b.shape) })
+    else {
+        let m = immArrayGet(a.shape, 0);
+        let k1 = immArrayGet(a.shape, 1);
+        let k2 = immArrayGet(b.shape, 0);
+        let n = immArrayGet(b.shape, 1);
+        if (k1 != k2) {
+            Err(ShapeMismatch("matmul: " + formatShape(a.shape) + " @ " + formatShape(b.shape)))
+        } else {
+            let ca = contiguous(a);
+            let cb = contiguous(b);
+            let out: MutNdArray a = mutZeros([m, n])?;
+            if (m > 0 && n > 0 && k1 > 0) {
+                let one: a = scalarOne();
+                let zero: a = scalarZero();
+                blasGemmRaw(false, false, m, n, k1, one, ca.buf, cb.buf, zero, out.buf)
+            } else ();
+            Ok(unsafeFreeze(out))
+        }
+    }
+}
+
+/// Matrix-vector product `A @ x` (`[m, n] @ [n] -> [m]`).
+pub def (BlasFloat a) => matvec(a: NdArray a, x: NdArray a): Result (NdArray a) NumErr = {
+    if (immArrayLen(a.shape) != 2) Err(RankMismatch { expected: 2, actual: immArrayLen(a.shape) })
+    else if (immArrayLen(x.shape) != 1) Err(RankMismatch { expected: 1, actual: immArrayLen(x.shape) })
+    else {
+        let m = immArrayGet(a.shape, 0);
+        let n = immArrayGet(a.shape, 1);
+        let nx = immArrayGet(x.shape, 0);
+        if (n != nx) {
+            Err(ShapeMismatch("matvec: " + formatShape(a.shape) + " @ " + formatShape(x.shape)))
+        } else {
+            let ca = contiguous(a);
+            let cx = contiguous(x);
+            let out: MutNdArray a = mutZeros([m])?;
+            if (m > 0 && n > 0) {
+                let one: a = scalarOne();
+                let zero: a = scalarZero();
+                blasGemvRaw(false, m, n, one, ca.buf, cx.buf, zero, out.buf)
+            } else ();
+            Ok(unsafeFreeze(out))
+        }
+    }
+}
+
+/// Symmetric Gram matrix `A^T @ A` (`[m, n] -> [n, n]`) via BLAS `syrk` + mirror.
+pub def (BlasFloat a) => gramMatrix(a: NdArray a): Result (NdArray a) NumErr = {
+    if (immArrayLen(a.shape) != 2) Err(RankMismatch { expected: 2, actual: immArrayLen(a.shape) })
+    else {
+        let m = immArrayGet(a.shape, 0);
+        let n = immArrayGet(a.shape, 1);
+        let ca = contiguous(a);
+        let out: MutNdArray a = mutZeros([n, n])?;
+        if (m > 0 && n > 0) {
+            let one: a = scalarOne();
+            let zero: a = scalarZero();
+            blasSyrkUpperRaw(true, n, m, one, ca.buf, zero, out.buf);
+            let es64 = intToI64(out.elemSize);
+            let n64 = intToI64(n);
+            withForeignPtr(out.buf, (p) -> {
+                let r = cell 0;
+                while (@r < n) {
+                    let c = cell (@r + 1);
+                    let r64 = intToI64(@r);
+                    while (@c < n) {
+                        let c64 = intToI64(@c);
+                        let v: a = scalarReadLe(p, (r64 * n64 + c64) * es64);
+                        scalarWriteLe(p, (c64 * n64 + r64) * es64, v);
+                        c <- @c + 1
+                    };
+                    r <- @r + 1
+                }
+            })
+        } else ();
+        Ok(unsafeFreeze(out))
+    }
+}
+
+/// BLAS inner product of two 1D arrays (`cblas_ddot` / `cblas_sdot`).
+pub def (BlasFloat a) => blasDot(x: NdArray a, y: NdArray a): Result a NumErr = {
+    if (immArrayLen(x.shape) != 1 || immArrayLen(y.shape) != 1) {
+        Err(RankMismatch { expected: 1, actual: if (immArrayLen(x.shape) != 1) immArrayLen(x.shape) else immArrayLen(y.shape) })
+    } else if (immArrayGet(x.shape, 0) != immArrayGet(y.shape, 0)) {
+        Err(ShapeMismatch("blasDot: " + formatShape(x.shape) + " vs " + formatShape(y.shape)))
+    } else {
+        let n = immArrayGet(x.shape, 0);
+        let cx = contiguous(x);
+        let cy = contiguous(y);
+        if (n == 0) Ok(scalarZero())
+        else Ok(blasDotRaw(n, cx.buf, cy.buf))
+    }
+}
+
+// ============================================================================
+// Internal Row-Major <-> Column-Major & Workspace Helpers
+// ============================================================================
+
+def checkedLp64Int(v64: Int64, ctx: String): Result Int NumErr =
+    if (v64 < intToI64(0) || v64 > intToI64(i32MaxVal())) {
+        Err(CapacityOverflow(ctx + ": LAPACK LP64 workspace size exceeds Int32"))
+    } else Ok(i64ToInt(v64))
+
+def checkedQueryLwork(qVal: Float, ctx: String): Result Int NumErr =
+    if (!isFinite64(qVal) || qVal < 1.0 || qVal >= intToFloat(i32MaxVal())) {
+        Err(CapacityOverflow(ctx + ": invalid or overflowing LAPACK workspace query"))
+    } else Ok(floatToInt(qVal) + 1)
+
+def rowMajorToColMajorF64(a: NdArray Float): Result ForeignPtr NumErr = {
+    let rows = immArrayGet(a.shape, 0);
+    let cols = immArrayGet(a.shape, 1);
+    let n = intToI64(rows) * intToI64(cols);
+    let nbytes = checkedByteSize(n, 8)?;
+    let dst = allocRawBytesChecked(nbytes)?;
+    let rs = immArrayGet(a.strides, 0);
+    let cs = immArrayGet(a.strides, 1);
+    let rows64 = intToI64(rows);
+    withForeignPtr(dst, (pd) ->
+        withForeignPtr(a.buf, (ps) -> {
+            let r = cell 0;
+            while (@r < rows) {
+                let r64 = intToI64(@r);
+                let c = cell 0;
+                while (@c < cols) {
+                    let c64 = intToI64(@c);
+                    let v = scopedPtrReadF64Le64(ps, (a.offset + r64 * rs + c64 * cs) * intToI64(8));
+                    scopedPtrWriteF64Le64(pd, (c64 * rows64 + r64) * intToI64(8), v);
+                    c <- @c + 1
+                };
+                r <- @r + 1
+            }
+        })
+    );
+    Ok(dst)
+}
+
+def colMajorToRowMajorF64(colBuf: ForeignPtr, rows: Int, cols: Int): Result (NdArray Float) NumErr = {
+    let out: MutNdArray Float = mutUninit([rows, cols])?;
+    let rows64 = intToI64(rows);
+    let cols64 = intToI64(cols);
+    withForeignPtr(out.buf, (pd) ->
+        withForeignPtr(colBuf, (ps) -> {
+            let r = cell 0;
+            while (@r < rows) {
+                let r64 = intToI64(@r);
+                let c = cell 0;
+                while (@c < cols) {
+                    let c64 = intToI64(@c);
+                    let v = scopedPtrReadF64Le64(ps, (c64 * rows64 + r64) * intToI64(8));
+                    scopedPtrWriteF64Le64(pd, (r64 * cols64 + c64) * intToI64(8), v);
+                    c <- @c + 1
+                };
+                r <- @r + 1
+            }
+        })
+    );
+    Ok(unsafeFreeze(out))
+}
+
+// ============================================================================
+// High-Level Double-Precision LAPACK Solvers & Decompositions
+// ============================================================================
+
+/// Solve a general square linear system `A @ x = b` (`A: [n, n]`, `b: [n] -> [n]`).
+pub def solve(a: NdArray Float, b: NdArray Float): Result (NdArray Float) NumErr = {
+    if (immArrayLen(a.shape) != 2) Err(RankMismatch { expected: 2, actual: immArrayLen(a.shape) })
+    else if (immArrayLen(b.shape) != 1) Err(RankMismatch { expected: 1, actual: immArrayLen(b.shape) })
+    else {
+        let m = immArrayGet(a.shape, 0);
+        let n = immArrayGet(a.shape, 1);
+        let nb = immArrayGet(b.shape, 0);
+        if (m != n) Err(ShapeMismatch("solve: matrix must be square, got " + formatShape(a.shape)))
+        else if (nb != n) Err(ShapeMismatch("solve: rhs length " + intToStr(nb) + " != " + intToStr(n)))
+        else if (n == 0) {
+            let empty: MutNdArray Float = mutUninit([0])?;
+            Ok(unsafeFreeze(empty))
+        } else {
+            let aCol = rowMajorToColMajorF64(a)?;
+            let xOut: MutNdArray Float = mutUninit([n])?;
+            let cb = contiguous(b);
+            withForeignPtr(xOut.buf, (pd) ->
+                withForeignPtr(cb.buf, (ps) ->
+                    scopedPtrCopyBytes(pd, intToI64(0), ps, intToI64(0), intToI64(n) * intToI64(8))
+                )
+            );
+            let ipiv = allocRawBytesChecked(intToI64(n) * intToI64(4))?;
+            let info = withAlloca(16, (meta) -> {
+                scopedPtrWriteI32Le(meta, 0, n);
+                scopedPtrWriteI32Le(meta, 4, 1);
+                scopedPtrWriteI32Le(meta, 8, n);
+                scopedPtrWriteI32Le(meta, 12, 0);
+                c_dgesv(
+                    scopedPtrOffset(meta, 0),
+                    scopedPtrOffset(meta, 4),
+                    aCol,
+                    scopedPtrOffset(meta, 8),
+                    ipiv,
+                    xOut.buf,
+                    scopedPtrOffset(meta, 8),
+                    scopedPtrOffset(meta, 12)
+                );
+                scopedPtrReadI32Le(meta, 12)
+            });
+            if (info == 0) Ok(unsafeFreeze(xOut))
+            else if (info > 0) Err(SingularMatrix("solve: U(" + intToStr(info) + "," + intToStr(info) + ") is zero"))
+            else Err(InvalidArgument("solve: illegal LAPACK argument " + intToStr(0 - info)))
+        }
+    }
+}
+
+/// Solve a symmetric positive-definite system `A @ x = b` via Cholesky (`dposv_`).
+/// Reads the lower triangle of row-major symmetric `A`.
+pub def solveSpd(a: NdArray Float, b: NdArray Float): Result (NdArray Float) NumErr = {
+    if (immArrayLen(a.shape) != 2) Err(RankMismatch { expected: 2, actual: immArrayLen(a.shape) })
+    else if (immArrayLen(b.shape) != 1) Err(RankMismatch { expected: 1, actual: immArrayLen(b.shape) })
+    else {
+        let m = immArrayGet(a.shape, 0);
+        let n = immArrayGet(a.shape, 1);
+        let nb = immArrayGet(b.shape, 0);
+        if (m != n) Err(ShapeMismatch("solveSpd: matrix must be square, got " + formatShape(a.shape)))
+        else if (nb != n) Err(ShapeMismatch("solveSpd: rhs length " + intToStr(nb) + " != " + intToStr(n)))
+        else if (n == 0) {
+            let empty: MutNdArray Float = mutUninit([0])?;
+            Ok(unsafeFreeze(empty))
+        } else {
+            let ca = contiguous(a);
+            let nbytes = checkedByteSize(intToI64(n) * intToI64(n), 8)?;
+            let aWork = allocRawBytesChecked(nbytes)?;
+            withForeignPtr(aWork, (pd) ->
+                withForeignPtr(ca.buf, (ps) ->
+                    scopedPtrCopyBytes(pd, intToI64(0), ps, intToI64(0), nbytes)
+                )
+            );
+            let xOut: MutNdArray Float = mutUninit([n])?;
+            let cb = contiguous(b);
+            withForeignPtr(xOut.buf, (pd) ->
+                withForeignPtr(cb.buf, (ps) ->
+                    scopedPtrCopyBytes(pd, intToI64(0), ps, intToI64(0), intToI64(n) * intToI64(8))
+                )
+            );
+            let info = withAlloca(20, (meta) -> {
+                scopedPtrSetByte(meta, 0, 85); // 'U' in col-major == lower triangle in row-major
+                scopedPtrWriteI32Le(meta, 4, n);
+                scopedPtrWriteI32Le(meta, 8, 1);
+                scopedPtrWriteI32Le(meta, 12, n);
+                scopedPtrWriteI32Le(meta, 16, 0);
+                c_dposv(
+                    scopedPtrOffset(meta, 0),
+                    scopedPtrOffset(meta, 4),
+                    scopedPtrOffset(meta, 8),
+                    aWork,
+                    scopedPtrOffset(meta, 12),
+                    xOut.buf,
+                    scopedPtrOffset(meta, 12),
+                    scopedPtrOffset(meta, 16)
+                );
+                scopedPtrReadI32Le(meta, 16)
+            });
+            if (info == 0) Ok(unsafeFreeze(xOut))
+            else if (info > 0) Err(NotPositiveDefinite("solveSpd: leading minor of order " + intToStr(info) + " is not positive definite"))
+            else Err(InvalidArgument("solveSpd: illegal LAPACK argument " + intToStr(0 - info)))
+        }
+    }
+}
+
+/// Cholesky factorization `A = L @ L^T` for symmetric positive-definite `A`.
+/// Reads the lower triangle of row-major `A` and returns lower-triangular `L`.
+pub def cholesky(a: NdArray Float): Result Cholesky NumErr = {
+    if (immArrayLen(a.shape) != 2) Err(RankMismatch { expected: 2, actual: immArrayLen(a.shape) })
+    else {
+        let m = immArrayGet(a.shape, 0);
+        let n = immArrayGet(a.shape, 1);
+        if (m != n) Err(ShapeMismatch("cholesky: matrix must be square, got " + formatShape(a.shape)))
+        else if (n == 0) {
+            let empty: MutNdArray Float = mutUninit([0, 0])?;
+            Ok(Cholesky { factor: unsafeFreeze(empty) })
+        } else {
+            let ca = contiguous(a);
+            let out: MutNdArray Float = mutUninit([n, n])?;
+            let nbytes = checkedByteSize(intToI64(n) * intToI64(n), 8)?;
+            withForeignPtr(out.buf, (pd) ->
+                withForeignPtr(ca.buf, (ps) ->
+                    scopedPtrCopyBytes(pd, intToI64(0), ps, intToI64(0), nbytes)
+                )
+            );
+            let info = withAlloca(16, (meta) -> {
+                scopedPtrSetByte(meta, 0, 85); // 'U'
+                scopedPtrWriteI32Le(meta, 4, n);
+                scopedPtrWriteI32Le(meta, 8, n);
+                scopedPtrWriteI32Le(meta, 12, 0);
+                c_dpotrf(
+                    scopedPtrOffset(meta, 0),
+                    scopedPtrOffset(meta, 4),
+                    out.buf,
+                    scopedPtrOffset(meta, 8),
+                    scopedPtrOffset(meta, 12)
+                );
+                scopedPtrReadI32Le(meta, 12)
+            });
+            if (info != 0) {
+                if (info > 0) Err(NotPositiveDefinite("cholesky: leading minor of order " + intToStr(info) + " is not positive definite"))
+                else Err(InvalidArgument("cholesky: illegal LAPACK argument " + intToStr(0 - info)))
+            } else {
+                let n64 = intToI64(n);
+                withForeignPtr(out.buf, (p) -> {
+                    let r = cell 0;
+                    while (@r < n) {
+                        let r64 = intToI64(@r);
+                        let c = cell (@r + 1);
+                        while (@c < n) {
+                            scopedPtrWriteF64Le64(p, (r64 * n64 + intToI64(@c)) * intToI64(8), 0.0);
+                            c <- @c + 1
+                        };
+                        r <- @r + 1
+                    }
+                });
+                Ok(Cholesky { factor: unsafeFreeze(out) })
+            }
+        }
+    }
+}
+
+/// Solve `A @ x = b` using a precomputed `Cholesky` factor (`dpotrs_`).
+/// Validates that `chol.factor` is a 2D square matrix matching `b`.
+pub def choleskySolve(chol: Cholesky, b: NdArray Float): Result (NdArray Float) NumErr = {
+    if (immArrayLen(chol.factor.shape) != 2) {
+        Err(RankMismatch { expected: 2, actual: immArrayLen(chol.factor.shape) })
+    } else if (immArrayLen(b.shape) != 1) {
+        Err(RankMismatch { expected: 1, actual: immArrayLen(b.shape) })
+    } else {
+        let rows = immArrayGet(chol.factor.shape, 0);
+        let cols = immArrayGet(chol.factor.shape, 1);
+        let nb = immArrayGet(b.shape, 0);
+        if (rows != cols) {
+            Err(ShapeMismatch("choleskySolve: factor must be square, got " + formatShape(chol.factor.shape)))
+        } else if (nb != rows) {
+            Err(ShapeMismatch("choleskySolve: rhs length " + intToStr(nb) + " != " + intToStr(rows)))
+        } else if (rows == 0) {
+            let empty: MutNdArray Float = mutUninit([0])?;
+            Ok(unsafeFreeze(empty))
+        } else {
+            let n = rows;
+            let cf = contiguous(chol.factor);
+            let cb = contiguous(b);
+            let xOut: MutNdArray Float = mutUninit([n])?;
+            withForeignPtr(xOut.buf, (pd) ->
+                withForeignPtr(cb.buf, (ps) ->
+                    scopedPtrCopyBytes(pd, intToI64(0), ps, intToI64(0), intToI64(n) * intToI64(8))
+                )
+            );
+            let info = withAlloca(20, (meta) -> {
+                scopedPtrSetByte(meta, 0, 85); // 'U'
+                scopedPtrWriteI32Le(meta, 4, n);
+                scopedPtrWriteI32Le(meta, 8, 1);
+                scopedPtrWriteI32Le(meta, 12, n);
+                scopedPtrWriteI32Le(meta, 16, 0);
+                c_dpotrs(
+                    scopedPtrOffset(meta, 0),
+                    scopedPtrOffset(meta, 4),
+                    scopedPtrOffset(meta, 8),
+                    cf.buf,
+                    scopedPtrOffset(meta, 12),
+                    xOut.buf,
+                    scopedPtrOffset(meta, 12),
+                    scopedPtrOffset(meta, 16)
+                );
+                scopedPtrReadI32Le(meta, 16)
+            });
+            if (info == 0) Ok(unsafeFreeze(xOut))
+            else Err(InvalidArgument("choleskySolve: illegal LAPACK argument " + intToStr(0 - info)))
+        }
+    }
+}
+
+/// Symmetric eigendecomposition (`dsyevd_`).
+/// Reads the upper triangle of symmetric `a`. Returns ascending eigenvalues
+/// `values: [n]` and orthonormal `vectors: [n, n]` (`A @ V == V @ diag(values)`).
+pub def eigh(a: NdArray Float): Result Eigh NumErr = {
+    if (immArrayLen(a.shape) != 2) Err(RankMismatch { expected: 2, actual: immArrayLen(a.shape) })
+    else {
+        let m = immArrayGet(a.shape, 0);
+        let n = immArrayGet(a.shape, 1);
+        if (m != n) Err(ShapeMismatch("eigh: matrix must be square, got " + formatShape(a.shape)))
+        else if (n == 0) {
+            let v0: MutNdArray Float = mutUninit([0])?;
+            let m0: MutNdArray Float = mutUninit([0, 0])?;
+            Ok(Eigh { values: unsafeFreeze(v0), vectors: unsafeFreeze(m0) })
+        } else {
+            let n64 = intToI64(n);
+            let lwork = checkedLp64Int(intToI64(1) + intToI64(6) * n64 + intToI64(2) * n64 * n64, "eigh")?;
+            let liwork = checkedLp64Int(intToI64(3) + intToI64(5) * n64, "eigh")?;
+            let aWork = rowMajorToColMajorF64(a)?;
+            let vals: MutNdArray Float = mutUninit([n])?;
+            let work = allocRawBytesChecked(intToI64(lwork) * intToI64(8))?;
+            let iwork = allocRawBytesChecked(intToI64(liwork) * intToI64(4))?;
+            let info = withAlloca(28, (meta) -> {
+                scopedPtrSetByte(meta, 0, 86); // 'V'
+                scopedPtrSetByte(meta, 1, 85); // 'U'
+                scopedPtrWriteI32Le(meta, 4, n);
+                scopedPtrWriteI32Le(meta, 8, n);
+                scopedPtrWriteI32Le(meta, 12, lwork);
+                scopedPtrWriteI32Le(meta, 16, liwork);
+                scopedPtrWriteI32Le(meta, 20, 0);
+                c_dsyevd(
+                    scopedPtrOffset(meta, 0),
+                    scopedPtrOffset(meta, 1),
+                    scopedPtrOffset(meta, 4),
+                    aWork,
+                    scopedPtrOffset(meta, 8),
+                    vals.buf,
+                    work,
+                    scopedPtrOffset(meta, 12),
+                    iwork,
+                    scopedPtrOffset(meta, 16),
+                    scopedPtrOffset(meta, 20)
+                );
+                scopedPtrReadI32Le(meta, 20)
+            });
+            if (info == 0) {
+                let vecs = colMajorToRowMajorF64(aWork, n, n)?;
+                Ok(Eigh { values: unsafeFreeze(vals), vectors: vecs })
+            } else if (info > 0) {
+                Err(ConvergenceFailed("eigh: dsyevd failed to converge (info=" + intToStr(info) + ")"))
+            } else {
+                Err(InvalidArgument("eigh: illegal LAPACK argument " + intToStr(0 - info)))
+            }
+        }
+    }
+}
+
+/// Thin (economy) Singular Value Decomposition `A = U @ diag(s) @ Vt` (`dgesdd_`).
+pub def svd(a: NdArray Float): Result Svd NumErr = {
+    if (immArrayLen(a.shape) != 2) Err(RankMismatch { expected: 2, actual: immArrayLen(a.shape) })
+    else {
+        let m = immArrayGet(a.shape, 0);
+        let n = immArrayGet(a.shape, 1);
+        let k = if (m < n) m else n;
+        if (k == 0) {
+            let u0: MutNdArray Float = mutUninit([m, 0])?;
+            let s0: MutNdArray Float = mutUninit([0])?;
+            let vt0: MutNdArray Float = mutUninit([0, n])?;
+            Ok(Svd { u: unsafeFreeze(u0), s: unsafeFreeze(s0), vt: unsafeFreeze(vt0) })
+        } else {
+            let aCol = rowMajorToColMajorF64(a)?;
+            let sOut: MutNdArray Float = mutUninit([k])?;
+            let uCol = allocRawBytesChecked(checkedByteSize(intToI64(m) * intToI64(k), 8)?)?;
+            let vtCol = allocRawBytesChecked(checkedByteSize(intToI64(k) * intToI64(n), 8)?)?;
+            let iwork = allocRawBytesChecked(checkedByteSize(intToI64(8) * intToI64(k), 4)?)?;
+            let (qInfo, qWork) = withAlloca(40, (meta) -> {
+                scopedPtrSetByte(meta, 0, 83); // 'S'
+                scopedPtrWriteI32Le(meta, 4, m);
+                scopedPtrWriteI32Le(meta, 8, n);
+                scopedPtrWriteI32Le(meta, 12, m);
+                scopedPtrWriteI32Le(meta, 16, m);
+                scopedPtrWriteI32Le(meta, 20, k);
+                scopedPtrWriteI32Le(meta, 24, -1);
+                scopedPtrWriteI32Le(meta, 28, 0);
+                scopedPtrWriteF64Le64(meta, intToI64(32), 0.0);
+                c_dgesdd(
+                    scopedPtrOffset(meta, 0),
+                    scopedPtrOffset(meta, 4),
+                    scopedPtrOffset(meta, 8),
+                    aCol,
+                    scopedPtrOffset(meta, 12),
+                    sOut.buf,
+                    uCol,
+                    scopedPtrOffset(meta, 16),
+                    vtCol,
+                    scopedPtrOffset(meta, 20),
+                    scopedPtrOffset(meta, 32),
+                    scopedPtrOffset(meta, 24),
+                    iwork,
+                    scopedPtrOffset(meta, 28)
+                );
+                (scopedPtrReadI32Le(meta, 28), scopedPtrReadF64Le64(meta, intToI64(32)))
+            });
+            if (qInfo != 0) {
+                Err(InvalidArgument("svd: workspace query failed (info=" + intToStr(qInfo) + ")"))
+            } else {
+                let lwork = checkedQueryLwork(qWork, "svd")?;
+                let work = allocRawBytesChecked(checkedByteSize(intToI64(lwork), 8)?)?;
+                let info = withAlloca(32, (meta) -> {
+                    scopedPtrSetByte(meta, 0, 83); // 'S'
+                    scopedPtrWriteI32Le(meta, 4, m);
+                    scopedPtrWriteI32Le(meta, 8, n);
+                    scopedPtrWriteI32Le(meta, 12, m);
+                    scopedPtrWriteI32Le(meta, 16, m);
+                    scopedPtrWriteI32Le(meta, 20, k);
+                    scopedPtrWriteI32Le(meta, 24, lwork);
+                    scopedPtrWriteI32Le(meta, 28, 0);
+                    c_dgesdd(
+                        scopedPtrOffset(meta, 0),
+                        scopedPtrOffset(meta, 4),
+                        scopedPtrOffset(meta, 8),
+                        aCol,
+                        scopedPtrOffset(meta, 12),
+                        sOut.buf,
+                        uCol,
+                        scopedPtrOffset(meta, 16),
+                        vtCol,
+                        scopedPtrOffset(meta, 20),
+                        work,
+                        scopedPtrOffset(meta, 24),
+                        iwork,
+                        scopedPtrOffset(meta, 28)
+                    );
+                    scopedPtrReadI32Le(meta, 28)
+                });
+                if (info == 0) {
+                    let uMat = colMajorToRowMajorF64(uCol, m, k)?;
+                    let vtMat = colMajorToRowMajorF64(vtCol, k, n)?;
+                    Ok(Svd { u: uMat, s: unsafeFreeze(sOut), vt: vtMat })
+                } else if (info > 0) {
+                    Err(ConvergenceFailed("svd: dgesdd failed to converge (info=" + intToStr(info) + ")"))
+                } else {
+                    Err(InvalidArgument("svd: illegal LAPACK argument " + intToStr(0 - info)))
+                }
+            }
+        }
+    }
+}
+
+/// Minimum-norm least squares `min ||A @ x - b||_2` (`A: [m, n]`, `b: [m]`) via `dgelsd_`.
+pub def lstsq(a: NdArray Float, b: NdArray Float): Result Lstsq NumErr = {
+    if (immArrayLen(a.shape) != 2) Err(RankMismatch { expected: 2, actual: immArrayLen(a.shape) })
+    else if (immArrayLen(b.shape) != 1) Err(RankMismatch { expected: 1, actual: immArrayLen(b.shape) })
+    else {
+        let m = immArrayGet(a.shape, 0);
+        let n = immArrayGet(a.shape, 1);
+        let nb = immArrayGet(b.shape, 0);
+        if (nb != m) Err(ShapeMismatch("lstsq: rhs length " + intToStr(nb) + " != rows " + intToStr(m)))
+        else if (m == 0 || n == 0) {
+            let empty: MutNdArray Float = mutZeros([n])?;
+            Ok(Lstsq { coef: unsafeFreeze(empty), rank: 0 })
+        } else {
+            let aCol = rowMajorToColMajorF64(a)?;
+            let ldb = if (m > n) m else n;
+            let k = if (m < n) m else n;
+            let bWork = allocRawBytesChecked(checkedByteSize(intToI64(ldb), 8)?)?;
+            let cb = contiguous(b);
+            withForeignPtr(bWork, (pd) ->
+                withForeignPtr(cb.buf, (ps) -> {
+                    scopedPtrCopyBytes(pd, intToI64(0), ps, intToI64(0), intToI64(m) * intToI64(8));
+                    let i = cell m;
+                    while (@i < ldb) {
+                        scopedPtrWriteF64Le64(pd, intToI64(@i) * intToI64(8), 0.0);
+                        i <- @i + 1
+                    }
+                })
+            );
+            let sBuf = allocRawBytesChecked(checkedByteSize(intToI64(k), 8)?)?;
+            let (qInfo, qWork, qIwork) = withAlloca(48, (meta) -> {
+                scopedPtrWriteI32Le(meta, 0, m);
+                scopedPtrWriteI32Le(meta, 4, n);
+                scopedPtrWriteI32Le(meta, 8, 1);
+                scopedPtrWriteI32Le(meta, 12, m);
+                scopedPtrWriteI32Le(meta, 16, ldb);
+                scopedPtrWriteI32Le(meta, 20, 0);
+                scopedPtrWriteI32Le(meta, 24, -1);
+                scopedPtrWriteI32Le(meta, 28, 0);
+                scopedPtrWriteF64Le64(meta, intToI64(32), -1.0);
+                scopedPtrWriteF64Le64(meta, intToI64(40), 0.0);
+                withAlloca(4, (iwq) -> {
+                    scopedPtrWriteI32Le(iwq, 0, 0);
+                    c_dgelsd(
+                        scopedPtrOffset(meta, 0),
+                        scopedPtrOffset(meta, 4),
+                        scopedPtrOffset(meta, 8),
+                        aCol,
+                        scopedPtrOffset(meta, 12),
+                        bWork,
+                        scopedPtrOffset(meta, 16),
+                        sBuf,
+                        scopedPtrOffset(meta, 32),
+                        scopedPtrOffset(meta, 20),
+                        scopedPtrOffset(meta, 40),
+                        scopedPtrOffset(meta, 24),
+                        iwq,
+                        scopedPtrOffset(meta, 28)
+                    );
+                    (scopedPtrReadI32Le(meta, 28), scopedPtrReadF64Le64(meta, intToI64(40)), scopedPtrReadI32Le(iwq, 0))
+                })
+            });
+            if (qInfo != 0) {
+                Err(InvalidArgument("lstsq: workspace query failed (info=" + intToStr(qInfo) + ")"))
+            } else if (qIwork < 1) {
+                Err(CapacityOverflow("lstsq: invalid iwork query"))
+            } else {
+                let lwork = checkedQueryLwork(qWork, "lstsq")?;
+                let work = allocRawBytesChecked(checkedByteSize(intToI64(lwork), 8)?)?;
+                let iwork = allocRawBytesChecked(checkedByteSize(intToI64(qIwork), 4)?)?;
+                let (info, effRank) = withAlloca(40, (meta) -> {
+                    scopedPtrWriteI32Le(meta, 0, m);
+                    scopedPtrWriteI32Le(meta, 4, n);
+                    scopedPtrWriteI32Le(meta, 8, 1);
+                    scopedPtrWriteI32Le(meta, 12, m);
+                    scopedPtrWriteI32Le(meta, 16, ldb);
+                    scopedPtrWriteI32Le(meta, 20, 0);
+                    scopedPtrWriteI32Le(meta, 24, lwork);
+                    scopedPtrWriteI32Le(meta, 28, 0);
+                    scopedPtrWriteF64Le64(meta, intToI64(32), -1.0);
+                    c_dgelsd(
+                        scopedPtrOffset(meta, 0),
+                        scopedPtrOffset(meta, 4),
+                        scopedPtrOffset(meta, 8),
+                        aCol,
+                        scopedPtrOffset(meta, 12),
+                        bWork,
+                        scopedPtrOffset(meta, 16),
+                        sBuf,
+                        scopedPtrOffset(meta, 32),
+                        scopedPtrOffset(meta, 20),
+                        work,
+                        scopedPtrOffset(meta, 24),
+                        iwork,
+                        scopedPtrOffset(meta, 28)
+                    );
+                    (scopedPtrReadI32Le(meta, 28), scopedPtrReadI32Le(meta, 20))
+                });
+                if (info == 0) {
+                    let coefOut: MutNdArray Float = mutUninit([n])?;
+                    withForeignPtr(coefOut.buf, (pd) ->
+                        withForeignPtr(bWork, (ps) ->
+                            scopedPtrCopyBytes(pd, intToI64(0), ps, intToI64(0), intToI64(n) * intToI64(8))
+                        )
+                    );
+                    Ok(Lstsq { coef: unsafeFreeze(coefOut), rank: effRank })
+                } else if (info > 0) {
+                    Err(ConvergenceFailed("lstsq: dgelsd failed to converge (info=" + intToStr(info) + ")"))
+                } else {
+                    Err(InvalidArgument("lstsq: illegal LAPACK argument " + intToStr(0 - info)))
+                }
+            }
+        }
+    }
+}
+
+/// L2-regularized least squares (`(X^T X + lambda I) w = X^T y`, finite `lambda > 0`).
+pub def ridge(x: NdArray Float, y: NdArray Float, lambda: Float): Result (NdArray Float) NumErr = {
+    if (immArrayLen(x.shape) != 2) Err(RankMismatch { expected: 2, actual: immArrayLen(x.shape) })
+    else if (immArrayLen(y.shape) != 1) Err(RankMismatch { expected: 1, actual: immArrayLen(y.shape) })
+    else if (!isFinite64(lambda) || lambda <= 0.0) Err(InvalidArgument("ridge: lambda must be finite and > 0"))
+    else {
+        let m = immArrayGet(x.shape, 0);
+        let p = immArrayGet(x.shape, 1);
+        let ny = immArrayGet(y.shape, 0);
+        if (ny != m) Err(ShapeMismatch("ridge: y length " + intToStr(ny) + " != rows " + intToStr(m)))
+        else {
+            let g = gramMatrix(x)?;
+            let gMut: MutNdArray Float = mutUninit([p, p])?;
+            let p64 = intToI64(p);
+            let nbytes = checkedByteSize(p64 * p64, 8)?;
+            withForeignPtr(gMut.buf, (pd) ->
+                withForeignPtr(g.buf, (ps) -> {
+                    scopedPtrCopyBytes(pd, intToI64(0), ps, intToI64(0), nbytes);
+                    let i = cell intToI64(0);
+                    while (@i < p64) {
+                        let off = (@i * p64 + @i) * intToI64(8);
+                        scopedPtrWriteF64Le64(pd, off, scopedPtrReadF64Le64(pd, off) + lambda);
+                        i <- @i + intToI64(1)
+                    }
+                })
+            );
+            let cx = contiguous(x);
+            let cy = contiguous(y);
+            let rhs: MutNdArray Float = mutZeros([p])?;
+            if (m > 0 && p > 0) {
+                blasGemvRaw(true, m, p, 1.0, cx.buf, cy.buf, 0.0, rhs.buf)
+            } else ();
+            solveSpd(unsafeFreeze(gMut), unsafeFreeze(rhs))
+        }
+    }
+}
+
+/// Determinant of a square matrix via LU factorization (`dgetrf_`).
+pub def det(a: NdArray Float): Result Float NumErr = {
+    if (immArrayLen(a.shape) != 2) Err(RankMismatch { expected: 2, actual: immArrayLen(a.shape) })
+    else {
+        let m = immArrayGet(a.shape, 0);
+        let n = immArrayGet(a.shape, 1);
+        if (m != n) Err(ShapeMismatch("det: matrix must be square, got " + formatShape(a.shape)))
+        else if (n == 0) Ok(1.0)
+        else {
+            let aCol = rowMajorToColMajorF64(a)?;
+            let ipiv = allocRawBytesChecked(intToI64(n) * intToI64(4))?;
+            let info = withAlloca(16, (meta) -> {
+                scopedPtrWriteI32Le(meta, 0, n);
+                scopedPtrWriteI32Le(meta, 4, n);
+                scopedPtrWriteI32Le(meta, 8, n);
+                scopedPtrWriteI32Le(meta, 12, 0);
+                c_dgetrf(
+                    scopedPtrOffset(meta, 0),
+                    scopedPtrOffset(meta, 4),
+                    aCol,
+                    scopedPtrOffset(meta, 8),
+                    ipiv,
+                    scopedPtrOffset(meta, 12)
+                );
+                scopedPtrReadI32Le(meta, 12)
+            });
+            if (info > 0) Ok(0.0)
+            else if (info < 0) Err(InvalidArgument("det: illegal LAPACK argument " + intToStr(0 - info)))
+            else {
+                let n64 = intToI64(n);
+                let prod = withForeignPtr(aCol, (pa) ->
+                    withForeignPtr(ipiv, (pp) -> {
+                        let acc = cell 1.0;
+                        let swaps = cell 0;
+                        let i = cell 0;
+                        while (@i < n) {
+                            let i64 = intToI64(@i);
+                            acc <- @acc * scopedPtrReadF64Le64(pa, (i64 * n64 + i64) * intToI64(8));
+                            if (scopedPtrReadI32Le(pp, @i * 4) != @i + 1) swaps <- @swaps + 1 else ();
+                            i <- @i + 1
+                        };
+                        if (@swaps % 2 == 1) -1.0 * @acc else @acc
+                    })
+                );
+                Ok(prod)
+            }
+        }
+    }
+}
+
+/// Matrix inverse `A^{-1}` via `dgesv_` against `eye(n)`.
+pub def inv(a: NdArray Float): Result (NdArray Float) NumErr = {
+    if (immArrayLen(a.shape) != 2) Err(RankMismatch { expected: 2, actual: immArrayLen(a.shape) })
+    else {
+        let m = immArrayGet(a.shape, 0);
+        let n = immArrayGet(a.shape, 1);
+        if (m != n) Err(ShapeMismatch("inv: matrix must be square, got " + formatShape(a.shape)))
+        else if (n == 0) eye(0)
+        else {
+            let aCol = rowMajorToColMajorF64(a)?;
+            let idMat: NdArray Float = eye(n)?;
+            let bCol = rowMajorToColMajorF64(idMat)?;
+            let ipiv = allocRawBytesChecked(intToI64(n) * intToI64(4))?;
+            let info = withAlloca(16, (meta) -> {
+                scopedPtrWriteI32Le(meta, 0, n);
+                scopedPtrWriteI32Le(meta, 4, n);
+                scopedPtrWriteI32Le(meta, 8, n);
+                scopedPtrWriteI32Le(meta, 12, 0);
+                c_dgesv(
+                    scopedPtrOffset(meta, 0),
+                    scopedPtrOffset(meta, 4),
+                    aCol,
+                    scopedPtrOffset(meta, 8),
+                    ipiv,
+                    bCol,
+                    scopedPtrOffset(meta, 8),
+                    scopedPtrOffset(meta, 12)
+                );
+                scopedPtrReadI32Le(meta, 12)
+            });
+            if (info == 0) colMajorToRowMajorF64(bCol, n, n)
+            else if (info > 0) Err(SingularMatrix("inv: matrix is singular (pivot " + intToStr(info) + ")"))
+            else Err(InvalidArgument("inv: illegal LAPACK argument " + intToStr(0 - info)))
+        }
+    }
+}

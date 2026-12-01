@@ -1,0 +1,16 @@
+name = "num"
+version = "0.1.0"
+src_dir = "src"
+tests = ["tests/spec.gsa"]
+
+[target.native]
+c_flags = ["-O2"]
+
+[[target.native.when]]
+os = "macos"
+link_flags = ["-framework", "Accelerate"]
+
+[[target.native.when]]
+os = "linux"
+pkg_config = "openblas"
+link_flags = ["-llapack", "-lm"]

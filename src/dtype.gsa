@@ -1,0 +1,318 @@
+// Core scalar concepts, typed error ADT, and option ADTs (`num.dtype`).
+//
+// Geisha-idiomatic design:
+// - `concept Scalar a` models unboxed off-heap storage (zero-dependency on `.npy`).
+// - `concept (Scalar a) => NpyCodec a` models `.npy` serialization independently.
+// - Arithmetic (`add`/`sub`/`mul`/`div`) reuses Geisha's built-in `Add`/`Sub`/`Mul`/`Div`.
+// - `concept (Scalar a) => Real a` covers floating-point transcendental & NaN semantics.
+// - All 64-bit byte offsets advance via `scopedPtrOffset64` (zero 32-bit truncation).
+
+use std.generic
+use std.math.{
+    exp, log, sqrt, sin, cos, tanh, abs, floor, ceil, pow,
+    expF32, logF32, sqrtF32, sinF32, cosF32, tanhF32, absF32, floorF32, ceilF32, powF32
+}
+use std.str.{intToStr, i64ToStr}
+
+/// Runtime element type descriptor for `.npy` serialization and diagnostics.
+pub data DType : Eq {
+    F64,
+    F32,
+    I64,
+    I32,
+    Bool8,
+}
+
+/// Structured error ADT for all fallible numerical operations.
+pub data NumErr : Eq {
+    ShapeMismatch(String),
+    RankMismatch { expected: Int, actual: Int },
+    AxisOutOfBounds { axis: Int, rank: Int },
+    IndexOutOfBounds { index: Int64, dim: Int64 },
+    InvalidShape(String),
+    InvalidArgument(String),
+    CapacityOverflow(String),
+    NonContiguous(String),
+    SingularMatrix(String),
+    NotPositiveDefinite(String),
+    ConvergenceFailed(String),
+    DTypeMismatch { expected: DType, actual: DType },
+    InvalidNpy(String),
+    IoError(String),
+}
+
+/// Degrees-of-freedom convention for variance and standard deviation.
+pub data Dof : Eq {
+    /// Population denominator `N` (`ddof = 0`).
+    Pop,
+    /// Sample (Bessel-corrected) denominator `N - 1` (`ddof = 1`).
+    Sample,
+}
+
+/// Sort direction.
+pub data Order : Eq {
+    Asc,
+    Desc,
+}
+
+/// Tie-breaking policy for ordinal/percentile ranking.
+pub data TieMethod : Eq {
+    /// Average rank among equal values (standard Spearman tie handling).
+    TieAvg,
+    /// Minimum rank among equal values (competition ranking).
+    TieMin,
+    /// Rank in order of first appearance.
+    TieFirst,
+}
+
+/// Format a `DType` as its canonical little-endian NumPy `.npy` descriptor string.
+pub def dtypeDescr(dt: DType): String = match dt {
+    F64 -> "<f8",
+    F32 -> "<f4",
+    I64 -> "<i8",
+    I32 -> "<i4",
+    Bool8 -> "|b1",
+}
+
+/// Byte width of a `DType`.
+pub verified def dtypeBytes(dt: DType): Int
+    ensures r -> r == 1 || r == 4 || r == 8
+= match dt {
+    F64 -> 8,
+    F32 -> 4,
+    I64 -> 8,
+    I32 -> 4,
+    Bool8 -> 1,
+}
+
+/// Format a `NumErr` into a human-readable diagnostic message.
+pub def formatErr(e: NumErr): String = match e {
+    ShapeMismatch(msg) -> "ShapeMismatch: " + msg,
+    RankMismatch { expected, actual } ->
+        "RankMismatch: expected rank " + intToStr(expected) + ", got " + intToStr(actual),
+    AxisOutOfBounds { axis, rank } ->
+        "AxisOutOfBounds: axis " + intToStr(axis) + " for rank " + intToStr(rank),
+    IndexOutOfBounds { index, dim } ->
+        "IndexOutOfBounds: index " + i64ToStr(index) + " for dim " + i64ToStr(dim),
+    InvalidShape(msg) -> "InvalidShape: " + msg,
+    InvalidArgument(msg) -> "InvalidArgument: " + msg,
+    CapacityOverflow(msg) -> "CapacityOverflow: " + msg,
+    NonContiguous(msg) -> "NonContiguous: " + msg,
+    SingularMatrix(msg) -> "SingularMatrix: " + msg,
+    NotPositiveDefinite(msg) -> "NotPositiveDefinite: " + msg,
+    ConvergenceFailed(msg) -> "ConvergenceFailed: " + msg,
+    DTypeMismatch { expected, actual } ->
+        "DTypeMismatch: expected " + dtypeDescr(expected) + ", got " + dtypeDescr(actual),
+    InvalidNpy(msg) -> "InvalidNpy: " + msg,
+    IoError(msg) -> "IoError: " + msg,
+}
+
+// ============================================================================
+// IEEE-754 NaN / Finiteness Helpers
+// ============================================================================
+
+/// Canonical IEEE-754 quiet NaN (`Float` / f64).
+pub def nan64(): Float = 0.0 / 0.0
+
+/// Canonical IEEE-754 quiet NaN (`Float32` / f32).
+pub def nan32(): Float32 = floatToF32(0.0) / floatToF32(0.0)
+
+/// True iff `x` is NaN (uses `!(x == x)` since Geisha `!=` is ordered `fcmp one`).
+pub def isNan64(x: Float): Bool = !(x == x)
+
+/// True iff `x` is finite (not NaN and not +/-Inf).
+pub def isFinite64(x: Float): Bool = (x == x) && (x - x == 0.0)
+
+/// True iff `x` is NaN (`Float32`).
+pub def isNan32(x: Float32): Bool = !(x == x)
+
+/// True iff `x` is finite (`Float32`).
+pub def isFinite32(x: Float32): Bool = (x == x) && (x - x == floatToF32(0.0))
+
+// ============================================================================
+// Checked 64-bit Arithmetic Helpers
+// ============================================================================
+
+/// Maximum signed 64-bit integer (`2^63 - 1`).
+pub def i64MaxVal(): Int64 = {
+    let half = intToI64(1) << 62;
+    (half - intToI64(1)) + half
+}
+
+/// Maximum signed 32-bit integer (`2^31 - 1`).
+pub def i32MaxVal(): Int = 2147483647
+
+/// Checked non-negative `Int64` multiplication.
+pub def checkedMulNonNegI64(a: Int64, b: Int64): Option Int64 =
+    if (a < intToI64(0) || b < intToI64(0)) None
+    else if (a == intToI64(0) || b == intToI64(0)) Some(intToI64(0))
+    else if (a > i64MaxVal() / b) None
+    else Some(a * b)
+
+/// Checked non-negative `Int64` addition.
+pub def checkedAddNonNegI64(a: Int64, b: Int64): Option Int64 =
+    if (a < intToI64(0) || b < intToI64(0)) None
+    else if (a > i64MaxVal() - b) None
+    else Some(a + b)
+
+// ============================================================================
+// Open Concept Hierarchy: `Scalar`, `NpyCodec`, `Real`
+// ============================================================================
+
+/// Storable unboxed element types for `NdArray a` and `MutNdArray a`.
+///
+/// Decoupled from `.npy` encoding (`NpyCodec`) and transcendental math (`Real`)
+/// so downstream types can implement storage without artificial constraints.
+pub concept Scalar a {
+    scalarBytes: a -> Int
+    scalarZero: () -> a
+    scalarOne: () -> a
+    scalarReadLe: (ScopedPtr, Int64) -> a
+    scalarWriteLe: (ScopedPtr, Int64, a) -> Void
+    scalarToFloat64: a -> Float
+}
+
+/// Element types with a canonical NumPy `.npy` binary representation.
+pub concept (Scalar a) => NpyCodec a {
+    npyDType: a -> DType
+}
+
+/// Real floating-point element types (`Float` / f64 and `Float32` / f32).
+pub concept (Scalar a) => Real a {
+    realNan: () -> a
+    realIsNan: a -> Bool
+    realIsFinite: a -> Bool
+    realFromFloat64: Float -> a
+    realNeg: a -> a
+    realAbs: a -> a
+    realSqrt: a -> a
+    realExp: a -> a
+    realLog: a -> a
+    realSin: a -> a
+    realCos: a -> a
+    realTanh: a -> a
+    realFloor: a -> a
+    realCeil: a -> a
+    realPow: (a, a) -> a
+    realMin: (a, a) -> a
+    realMax: (a, a) -> a
+}
+
+pub instance Scalar Float {
+    def scalarBytes(_x: Float): Int = 8
+    def scalarZero(): Float = 0.0
+    def scalarOne(): Float = 1.0
+    def scalarReadLe(p: ScopedPtr, byteOff: Int64): Float = scopedPtrReadF64Le64(p, byteOff)
+    def scalarWriteLe(p: ScopedPtr, byteOff: Int64, v: Float): Void = scopedPtrWriteF64Le64(p, byteOff, v)
+    def scalarToFloat64(x: Float): Float = x
+}
+
+pub instance Scalar Float32 {
+    def scalarBytes(_x: Float32): Int = 4
+    def scalarZero(): Float32 = floatToF32(0.0)
+    def scalarOne(): Float32 = floatToF32(1.0)
+    def scalarReadLe(p: ScopedPtr, byteOff: Int64): Float32 = scopedPtrReadF32Le64(p, byteOff)
+    def scalarWriteLe(p: ScopedPtr, byteOff: Int64, v: Float32): Void = scopedPtrWriteF32Le64(p, byteOff, v)
+    def scalarToFloat64(x: Float32): Float = f32ToFloat(x)
+}
+
+pub instance Scalar Int64 {
+    def scalarBytes(_x: Int64): Int = 8
+    def scalarZero(): Int64 = intToI64(0)
+    def scalarOne(): Int64 = intToI64(1)
+    def scalarReadLe(p: ScopedPtr, byteOff: Int64): Int64 = scopedPtrReadI64Le(p, byteOff)
+    def scalarWriteLe(p: ScopedPtr, byteOff: Int64, v: Int64): Void = scopedPtrWriteI64Le(p, byteOff, v)
+    def scalarToFloat64(x: Int64): Float = i64ToFloat(x)
+}
+
+pub instance Scalar Int {
+    def scalarBytes(_x: Int): Int = 4
+    def scalarZero(): Int = 0
+    def scalarOne(): Int = 1
+    def scalarReadLe(p: ScopedPtr, byteOff: Int64): Int =
+        scopedPtrReadI32Le(scopedPtrOffset64(p, byteOff), 0)
+    def scalarWriteLe(p: ScopedPtr, byteOff: Int64, v: Int): Void =
+        scopedPtrWriteI32Le(scopedPtrOffset64(p, byteOff), 0, v)
+    def scalarToFloat64(x: Int): Float = intToFloat(x)
+}
+
+pub instance Scalar Bool {
+    def scalarBytes(_x: Bool): Int = 1
+    def scalarZero(): Bool = false
+    def scalarOne(): Bool = true
+    def scalarReadLe(p: ScopedPtr, byteOff: Int64): Bool =
+        scopedPtrByteAt(scopedPtrOffset64(p, byteOff), 0) != 0
+    def scalarWriteLe(p: ScopedPtr, byteOff: Int64, v: Bool): Void =
+        scopedPtrSetByte(scopedPtrOffset64(p, byteOff), 0, if (v) 1 else 0)
+    def scalarToFloat64(x: Bool): Float = if (x) 1.0 else 0.0
+}
+
+pub instance NpyCodec Float {
+    def npyDType(_x: Float): DType = F64
+}
+
+pub instance NpyCodec Float32 {
+    def npyDType(_x: Float32): DType = F32
+}
+
+pub instance NpyCodec Int64 {
+    def npyDType(_x: Int64): DType = I64
+}
+
+pub instance NpyCodec Int {
+    def npyDType(_x: Int): DType = I32
+}
+
+pub instance NpyCodec Bool {
+    def npyDType(_x: Bool): DType = Bool8
+}
+
+pub instance Real Float {
+    def realNan(): Float = nan64()
+    def realIsNan(x: Float): Bool = isNan64(x)
+    def realIsFinite(x: Float): Bool = isFinite64(x)
+    def realFromFloat64(x: Float): Float = x
+    // Multiply by -1.0 to preserve IEEE-754 signed zero (-0.0)
+    def realNeg(a: Float): Float = -1.0 * a
+    def realAbs(a: Float): Float = abs(a)
+    def realSqrt(a: Float): Float = sqrt(a)
+    def realExp(a: Float): Float = exp(a)
+    def realLog(a: Float): Float = log(a)
+    def realSin(a: Float): Float = sin(a)
+    def realCos(a: Float): Float = cos(a)
+    def realTanh(a: Float): Float = tanh(a)
+    def realFloor(a: Float): Float = floor(a)
+    def realCeil(a: Float): Float = ceil(a)
+    def realPow(a: Float, b: Float): Float = pow(a, b)
+    // Consistent NaN-propagating min/max (order-independent)
+    def realMin(a: Float, b: Float): Float =
+        if (isNan64(a) || isNan64(b)) nan64()
+        else if (a < b) a else b
+    def realMax(a: Float, b: Float): Float =
+        if (isNan64(a) || isNan64(b)) nan64()
+        else if (a > b) a else b
+}
+
+pub instance Real Float32 {
+    def realNan(): Float32 = nan32()
+    def realIsNan(x: Float32): Bool = isNan32(x)
+    def realIsFinite(x: Float32): Bool = isFinite32(x)
+    def realFromFloat64(x: Float): Float32 = floatToF32(x)
+    def realNeg(a: Float32): Float32 = floatToF32(-1.0) * a
+    def realAbs(a: Float32): Float32 = absF32(a)
+    def realSqrt(a: Float32): Float32 = sqrtF32(a)
+    def realExp(a: Float32): Float32 = expF32(a)
+    def realLog(a: Float32): Float32 = logF32(a)
+    def realSin(a: Float32): Float32 = sinF32(a)
+    def realCos(a: Float32): Float32 = cosF32(a)
+    def realTanh(a: Float32): Float32 = tanhF32(a)
+    def realFloor(a: Float32): Float32 = floorF32(a)
+    def realCeil(a: Float32): Float32 = ceilF32(a)
+    def realPow(a: Float32, b: Float32): Float32 = powF32(a, b)
+    def realMin(a: Float32, b: Float32): Float32 =
+        if (isNan32(a) || isNan32(b)) nan32()
+        else if (a < b) a else b
+    def realMax(a: Float32, b: Float32): Float32 =
+        if (isNan32(a) || isNan32(b)) nan32()
+        else if (a > b) a else b
+}

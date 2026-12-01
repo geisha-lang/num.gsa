@@ -1,0 +1,58 @@
+// Ergonomic, safe top-level facade for `num.gsa` (`use num.*` or `use num.{vec, matmul, ...}`).
+//
+// Low-level zero-copy buffer interop (`unsafeFromHostBuf`, `unsafeFreeze`,
+// `storageBuf`, `byteOffset`) lives in `num.array` so the default `num` facade
+// preserves strict value immutability and bounds guarantees.
+
+pub use num.dtype.{
+    DType, F64, F32, I64, I32, Bool8,
+    NumErr, ShapeMismatch, RankMismatch, AxisOutOfBounds, IndexOutOfBounds,
+    InvalidShape, InvalidArgument, CapacityOverflow, NonContiguous,
+    SingularMatrix, NotPositiveDefinite, ConvergenceFailed, DTypeMismatch,
+    InvalidNpy, IoError,
+    Dof, Pop, Sample, Order, Asc, Desc, TieMethod, TieAvg, TieMin, TieFirst,
+    dtypeDescr, dtypeBytes, formatErr,
+    nan64, nan32, isNan64, isFinite64, isNan32, isFinite32,
+    Scalar, NpyCodec, Real
+}
+
+pub use num.array.{
+    NdArray, MutNdArray,
+    ndim, size, len, lenChecked, dim, shapeList, isContiguous, formatShape,
+    mutFull, mutZeros, mutUninit, mutGetFlat, mutSetFlat, mutSet2d,
+    freeze, thaw, contiguous,
+    full, zeros, ones, fullNan, fromList, vec, mat, arange, linspace, eye, fromFn2d,
+    toFloat64, toFloat32,
+    get1, get2, getAt, toList,
+    reshape, transpose2d, sliceAxis, sliceAxisStep, row, col, diagView
+}
+
+pub use num.ops.{
+    add, sub, mul, div, elemMin, elemMax,
+    mapElem, addScalar, subScalar, scale, divScalar, powScalar,
+    neg, absArr, sqrtArr, expArr, logArr, sinArr, cosArr, tanhArr, floorArr, ceilArr, square, clip,
+    addRow, subRow, mulRow, divRow, addCol, subCol, mulCol, divCol,
+    gtScalar, ltScalar, whereMask,
+    sum, sumInt64, mean, variance, std, minVal, maxVal, dot, sumAxis2d, meanAxis2d
+}
+
+pub use num.linalg.{
+    BlasFloat, Cholesky, Eigh, Svd, Lstsq,
+    matmul, matvec, gramMatrix, blasDot,
+    solve, solveSpd, cholesky, choleskySolve, eigh, svd, lstsq, ridge, det, inv
+}
+
+pub use num.stats.{
+    nanCount, nanSum, nanMean, nanVar, nanStd, nanMin, nanMax,
+    sort, argsort, quantile, median,
+    rank, pctRank, corr, rankCorr,
+    demeanRows, zscoreRows, pctRankRows,
+    shift1d, rollingMean1d, rollingStd1d, ewmMean1d
+}
+
+pub use num.npy.{
+    NpyHeader, inspectNpy, loadNpy, saveNpy
+}
+
+/// Pipe operator for clean left-to-right numerical pipelines.
+pub def (|>)(x: a, f: a -> b): b = f(x)

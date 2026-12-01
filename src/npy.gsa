@@ -1,0 +1,420 @@
+// 100% Pure-Geisha NumPy `.npy` (v1.0 / v2.0) reader & writer (`num.npy`).
+//
+// Zero custom C code:
+// - Reads via `sys.fs.withMmap` with 64-bit safe byte offsets (no 2 GiB truncation).
+// - Writes directly from `NdArray.buf` via `fopen`/`fwrite`/`fclose` and checks
+//   `fclose` return value so delayed flush errors are never swallowed.
+// - Supports single- or double-quoted header keys, strict Python tuple syntax
+//   (rejects `(2)`, accepts `()`, `(2,)`, `(2, 3)`), C-order and Fortran-order,
+//   and automatic v2.0 headers when header length exceeds 65535 bytes.
+// - Supported little-endian dtypes: `<f8`, `<f4`, `<i8`, `<i4`, `|b1`.
+
+use std.list.{listRev}
+use std.str.{intToStr, parseInt}
+use sys.fs.{Mmap, withMmap, mmapLen, mmapByteAt64}
+use num.dtype.{
+    DType, F64, F32, I64, I32, Bool8, dtypeDescr,
+    NumErr, DTypeMismatch, InvalidNpy, IoError, CapacityOverflow,
+    i32MaxVal, Scalar, NpyCodec, npyDType, scalarZero, scalarBytes
+}
+use num.array.{
+    NdArray, MutNdArray, contiguous, validateShape, allocRawBytesChecked,
+    checkedByteSize, mutUninitShape, unsafeFreeze
+}
+
+extern "fopen" def c_fopen(path: String, mode: String): Ptr
+extern "fwrite" def c_fwrite(buf: ScopedPtr, size: Int64, count: Int64, stream: Ptr): Int64
+extern "fclose" def c_fclose(stream: Ptr): Int
+
+/// Parsed metadata header of a `.npy` file.
+pub data NpyHeader {
+    major: Int,
+    minor: Int,
+    dtype: DType,
+    fortranOrder: Bool,
+    shape: List Int,
+    dataOffset: Int64,
+}
+
+// ============================================================================
+// Header Parsing (Pure Geisha, Accepts Single/Double Quotes & Strict Tuples)
+// ============================================================================
+
+def parseDescr(s: String): Result DType NumErr =
+    if (s == "<f8" || s == "=f8" || s == "f8") Ok(F64)
+    else if (s == "<f4" || s == "=f4" || s == "f4") Ok(F32)
+    else if (s == "<i8" || s == "=i8" || s == "i8") Ok(I64)
+    else if (s == "<i4" || s == "=i4" || s == "i4") Ok(I32)
+    else if (s == "|b1" || s == "b1" || s == "?") Ok(Bool8)
+    else Err(InvalidNpy("unsupported .npy descr: '" + s + "'"))
+
+def findSubstr(hay: String, needle: String): Option Int = {
+    let hn = strLen(hay);
+    let nn = strLen(needle);
+    if (nn == 0) Some(0)
+    else if (nn > hn) None
+    else {
+        let found = cell None;
+        let i = cell 0;
+        while (@i <= hn - nn && match @found { None -> true, Some(_) -> false }) {
+            let ok = cell true;
+            let j = cell 0;
+            while (@j < nn && @ok) {
+                if (strByteAt(hay, @i + @j) != strByteAt(needle, @j)) ok <- false else ();
+                j <- @j + 1
+            };
+            if (@ok) found <- Some(@i) else ();
+            i <- @i + 1
+        };
+        @found
+    }
+}
+
+def findKeyValueStart(hdr: String, keyName: String): Option Int = {
+    let single = "'" + keyName + "'";
+    let dbl = "\"" + keyName + "\"";
+    let keyPos = match findSubstr(hdr, single) {
+        Some(p) -> Some(p + strLen(single)),
+        None -> match findSubstr(hdr, dbl) {
+            Some(p2) -> Some(p2 + strLen(dbl)),
+            None -> None,
+        },
+    };
+    match keyPos {
+        None -> None,
+        Some(afterKey) -> {
+            let n = strLen(hdr);
+            let i = cell afterKey;
+            while (@i < n && (strByteAt(hdr, @i) == 32 || strByteAt(hdr, @i) == 9)) {
+                i <- @i + 1
+            };
+            if (@i < n && strByteAt(hdr, @i) == 58) { // ':'
+                let j = cell (@i + 1);
+                while (@j < n && (strByteAt(hdr, @j) == 32 || strByteAt(hdr, @j) == 9)) {
+                    j <- @j + 1
+                };
+                Some(@j)
+            } else None
+        },
+    }
+}
+
+def extractQuotedAfter(hdr: String, keyName: String): Result String NumErr =
+    match findKeyValueStart(hdr, keyName) {
+        None -> Err(InvalidNpy("missing key '" + keyName + "' in .npy header")),
+        Some(pos) -> {
+            let n = strLen(hdr);
+            if (pos >= n || (strByteAt(hdr, pos) != 39 && strByteAt(hdr, pos) != 34)) {
+                Err(InvalidNpy("expected quoted string for '" + keyName + "'"))
+            } else {
+                let q = strByteAt(hdr, pos);
+                let start = pos + 1;
+                let j = cell start;
+                while (@j < n && strByteAt(hdr, @j) != q) {
+                    j <- @j + 1
+                };
+                if (@j >= n) Err(InvalidNpy("unterminated string for '" + keyName + "'"))
+                else Ok(strSlice(hdr, start, @j))
+            }
+        },
+    }
+
+def extractBoolAfter(hdr: String, keyName: String): Result Bool NumErr =
+    match findKeyValueStart(hdr, keyName) {
+        None -> Err(InvalidNpy("missing key '" + keyName + "' in .npy header")),
+        Some(pos) -> {
+            let n = strLen(hdr);
+            let j = cell pos;
+            while (@j < n && strByteAt(hdr, @j) != 44 && strByteAt(hdr, @j) != 125 && strByteAt(hdr, @j) != 32 && strByteAt(hdr, @j) != 9) {
+                j <- @j + 1
+            };
+            let tok = strSlice(hdr, pos, @j);
+            // Skip trailing whitespace and verify proper dict delimiter (',' or '}')
+            let k = cell @j;
+            while (@k < n && (strByteAt(hdr, @k) == 32 || strByteAt(hdr, @k) == 9)) {
+                k <- @k + 1
+            };
+            if (@k >= n || (strByteAt(hdr, @k) != 44 && strByteAt(hdr, @k) != 125)) {
+                Err(InvalidNpy("unexpected trailing tokens after '" + keyName + "'"))
+            } else if (tok == "True") Ok(true)
+            else if (tok == "False") Ok(false)
+            else Err(InvalidNpy("invalid boolean '" + tok + "' for '" + keyName + "'"))
+        },
+    }
+
+// Strict Python tuple parser: accepts `()`, `(2,)`, `(2, 3)`, `(2, 3,)`; rejects `(2)`.
+def extractShapeAfter(hdr: String, keyName: String): Result (List Int) NumErr =
+    match findKeyValueStart(hdr, keyName) {
+        None -> Err(InvalidNpy("missing key '" + keyName + "' in .npy header")),
+        Some(pos) -> {
+            let n = strLen(hdr);
+            if (pos >= n || strByteAt(hdr, pos) != 40) { // '('
+                Err(InvalidNpy("expected '(' for shape tuple"))
+            } else {
+                let j = cell (pos + 1);
+                let dims = cell Nil;
+                let count = cell 0;
+                let sawComma = cell false;
+                let expectElemOrEnd = cell true;
+                let err = cell None;
+                while (@j < n && strByteAt(hdr, @j) != 41 && match @err { None -> true, Some(_) -> false }) {
+                    let b = strByteAt(hdr, @j);
+                    if (b == 32 || b == 9) {
+                        j <- @j + 1
+                    } else if (b == 44) { // ','
+                        if (@expectElemOrEnd) {
+                            err <- Some(InvalidNpy("unexpected comma in shape tuple"))
+                        } else {
+                            sawComma <- true;
+                            expectElemOrEnd <- true;
+                            j <- @j + 1
+                        }
+                    } else if (b >= 48 && b <= 57) {
+                        if (!@expectElemOrEnd) {
+                            err <- Some(InvalidNpy("missing comma between shape dimensions"))
+                        } else {
+                            let dStart = @j;
+                            while (@j < n && strByteAt(hdr, @j) >= 48 && strByteAt(hdr, @j) <= 57) {
+                                j <- @j + 1
+                            };
+                            let tok = strSlice(hdr, dStart, @j);
+                            match parseInt(tok) {
+                                Ok(v) -> {
+                                    dims <- Cons(v, @dims);
+                                    count <- @count + 1;
+                                    expectElemOrEnd <- false
+                                },
+                                Err(_) -> err <- Some(InvalidNpy("invalid shape dim: " + tok)),
+                            }
+                        }
+                    } else {
+                        err <- Some(InvalidNpy("unexpected character in shape tuple"))
+                    }
+                };
+                match @err {
+                    Some(e) -> Err(e),
+                    None ->
+                        if (@j >= n) Err(InvalidNpy("unterminated shape tuple"))
+                        else if (@count == 1 && !@sawComma) Err(InvalidNpy("1D shape tuple must include trailing comma, e.g. (N,)"))
+                        else Ok(listRev(@dims)),
+                }
+            }
+        },
+    }
+
+def parseHeaderFromMmap(mm: Mmap): Result NpyHeader NumErr = {
+    let totalLen = mmapLen(mm);
+    if (totalLen < intToI64(10)) Err(InvalidNpy("file too short to be .npy"))
+    else {
+        let b0 = mmapByteAt64(mm, intToI64(0));
+        let b1 = mmapByteAt64(mm, intToI64(1));
+        let b2 = mmapByteAt64(mm, intToI64(2));
+        let b3 = mmapByteAt64(mm, intToI64(3));
+        let b4 = mmapByteAt64(mm, intToI64(4));
+        let b5 = mmapByteAt64(mm, intToI64(5));
+        if (b0 != 147 || b1 != 78 || b2 != 85 || b3 != 77 || b4 != 80 || b5 != 89) {
+            Err(InvalidNpy("bad .npy magic bytes"))
+        } else {
+            let major = mmapByteAt64(mm, intToI64(6));
+            let minor = mmapByteAt64(mm, intToI64(7));
+            if (minor != 0 || (major != 1 && major != 2)) {
+                Err(InvalidNpy("unsupported .npy version " + intToStr(major) + "." + intToStr(minor)))
+            } else {
+                let (hdrStart, hdrLen) =
+                    if (major == 1) {
+                        let lo = mmapByteAt64(mm, intToI64(8));
+                        let hi = mmapByteAt64(mm, intToI64(9));
+                        (intToI64(10), intToI64(lo + hi * 256))
+                    } else {
+                        if (totalLen < intToI64(12)) (intToI64(-1), intToI64(0))
+                        else {
+                            let b8 = intToI64(mmapByteAt64(mm, intToI64(8)));
+                            let b9 = intToI64(mmapByteAt64(mm, intToI64(9)));
+                            let b10 = intToI64(mmapByteAt64(mm, intToI64(10)));
+                            let b11 = intToI64(mmapByteAt64(mm, intToI64(11)));
+                            (intToI64(12), b8 + b9 * intToI64(256) + b10 * intToI64(65536) + b11 * intToI64(16777216))
+                        }
+                    };
+                if (hdrStart < intToI64(0)) {
+                    Err(InvalidNpy("truncated .npy v2 header prefix"))
+                } else if (hdrLen > intToI64(i32MaxVal()) || hdrLen > totalLen - hdrStart) {
+                    Err(InvalidNpy("truncated or oversized .npy header"))
+                } else {
+                    let hdrStr = ptrSliceToString(ptrOffset64(mm.ptr, hdrStart), i64ToInt(hdrLen));
+                    let descrStr = extractQuotedAfter(hdrStr, "descr")?;
+                    let dt = parseDescr(descrStr)?;
+                    let fortran = extractBoolAfter(hdrStr, "fortran_order")?;
+                    let shape = extractShapeAfter(hdrStr, "shape")?;
+                    Ok(NpyHeader {
+                        major: major,
+                        minor: minor,
+                        dtype: dt,
+                        fortranOrder: fortran,
+                        shape: shape,
+                        dataOffset: hdrStart + hdrLen,
+                    })
+                }
+            }
+        }
+    }
+}
+
+/// Inspect a `.npy` file's header (dtype, shape, layout) without copying its payload.
+pub def inspectNpy(path: String): Result NpyHeader NumErr =
+    match withMmap(path, (mm) -> parseHeaderFromMmap(mm)) {
+        Err(msg) -> Err(IoError(msg)),
+        Ok(res) -> res,
+    }
+
+// ============================================================================
+// Typed `.npy` Reader & Writer (64-bit Offset Safe)
+// ============================================================================
+
+/// Load a `.npy` file into a statically-typed `NdArray a`.
+/// Fails with `DTypeMismatch` if the file's dtype does not match `a`.
+pub def (NpyCodec a) => loadNpy(path: String): Result (NdArray a) NumErr = {
+    let z: a = scalarZero();
+    let expectedDt = npyDType(z);
+    let es = scalarBytes(z);
+    let es64 = intToI64(es);
+    match withMmap(path, (mm) -> {
+        let hdr = parseHeaderFromMmap(mm)?;
+        if (hdr.dtype != expectedDt) {
+            Err(DTypeMismatch { expected: expectedDt, actual: hdr.dtype })
+        } else {
+            let (sh, st, n) = validateShape(hdr.shape)?;
+            let needBytes = checkedByteSize(n, es)?;
+            let availBytes = mmapLen(mm) - hdr.dataOffset;
+            if (needBytes > availBytes) {
+                Err(InvalidNpy("truncated .npy payload"))
+            } else {
+                let out: MutNdArray a = mutUninitShape(sh)?;
+                if (needBytes > intToI64(0)) {
+                    if (!hdr.fortranOrder || immArrayLen(sh) <= 1) {
+                        withForeignPtr(out.buf, (pd) -> {
+                            let i = cell intToI64(0);
+                            while (@i < needBytes) {
+                                scopedPtrSetByte(scopedPtrOffset64(pd, @i), 0, mmapByteAt64(mm, hdr.dataOffset + @i));
+                                i <- @i + intToI64(1)
+                            }
+                        })
+                    } else {
+                        let r = immArrayLen(sh);
+                        let colStMut = arrayNew(r, intToI64(1));
+                        let cs = cell intToI64(1);
+                        let k = cell 0;
+                        while (@k < r) {
+                            arraySet(colStMut, @k, @cs);
+                            cs <- @cs * intToI64(immArrayGet(sh, @k));
+                            k <- @k + 1
+                        };
+                        let colSt = arrayFreeze(colStMut);
+                        withForeignPtr(out.buf, (pd) -> {
+                            let flat = cell intToI64(0);
+                            while (@flat < n) {
+                                let rem = cell @flat;
+                                let srcElem = cell intToI64(0);
+                                let ax = cell (r - 1);
+                                while (@ax >= 0) {
+                                    let d = intToI64(immArrayGet(sh, @ax));
+                                    let coord = if (d > intToI64(0)) @rem % d else intToI64(0);
+                                    rem <- if (d > intToI64(0)) @rem / d else intToI64(0);
+                                    srcElem <- @srcElem + coord * immArrayGet(colSt, @ax);
+                                    ax <- @ax - 1
+                                };
+                                let sByte = hdr.dataOffset + @srcElem * es64;
+                                let dByte = @flat * es64;
+                                let b = cell intToI64(0);
+                                while (@b < es64) {
+                                    scopedPtrSetByte(scopedPtrOffset64(pd, dByte + @b), 0, mmapByteAt64(mm, sByte + @b));
+                                    b <- @b + intToI64(1)
+                                };
+                                flat <- @flat + intToI64(1)
+                            }
+                        })
+                    }
+                } else ();
+                Ok(unsafeFreeze(out))
+            }
+        }
+    }) {
+        Err(msg) -> Err(IoError(msg)),
+        Ok(res) -> res,
+    }
+}
+
+def formatShapeTuple(sh: ImmArray Int): String = {
+    let r = immArrayLen(sh);
+    if (r == 0) "()"
+    else if (r == 1) "(" + intToStr(immArrayGet(sh, 0)) + ",)"
+    else {
+        let out = cell "(";
+        let i = cell 0;
+        while (@i < r) {
+            if (@i > 0) out <- @out + ", " else ();
+            out <- @out + intToStr(immArrayGet(sh, @i));
+            i <- @i + 1
+        };
+        @out + ")"
+    }
+}
+
+/// Save an `NdArray a` to a standard NumPy `.npy` file (C-order, 64-byte aligned header).
+/// Automatically selects v2.0 when header length exceeds 65535 bytes and checks `fclose`.
+pub def (NpyCodec a) => saveNpy(path: String, a: NdArray a): Result Void NumErr = {
+    let ca = contiguous(a);
+    let z: a = scalarZero();
+    let descr = dtypeDescr(npyDType(z));
+    let rawDict = "{'descr': '" + descr + "', 'fortran_order': False, 'shape': " + formatShapeTuple(ca.shape) + ", }";
+    let dLen = strLen(rawDict);
+    let v1Base = 10 + dLen + 1;
+    let v1Pad = (64 - (v1Base % 64)) % 64;
+    let v1HdrLen = dLen + v1Pad + 1;
+    let useV2 = v1HdrLen > 65535;
+    let prefixLen = if (useV2) 12 else 10;
+    let baseLen = prefixLen + dLen + 1;
+    let pad = (64 - (baseLen % 64)) % 64;
+    let hdrLen = dLen + pad + 1;
+    let totalHdr = prefixLen + hdrLen;
+    let hdrBuf = allocRawBytesChecked(intToI64(totalHdr))?;
+    withForeignPtr(hdrBuf, (p) -> {
+        scopedPtrSetByte(p, 0, 147);
+        scopedPtrSetByte(p, 1, 78);
+        scopedPtrSetByte(p, 2, 85);
+        scopedPtrSetByte(p, 3, 77);
+        scopedPtrSetByte(p, 4, 80);
+        scopedPtrSetByte(p, 5, 89);
+        scopedPtrSetByte(p, 6, if (useV2) 2 else 1);
+        scopedPtrSetByte(p, 7, 0);
+        if (useV2) {
+            scopedPtrWriteI32Le(p, 8, hdrLen)
+        } else {
+            scopedPtrSetByte(p, 8, hdrLen & 255);
+            scopedPtrSetByte(p, 9, (hdrLen >> 8) & 255)
+        };
+        let i = cell 0;
+        while (@i < dLen) {
+            scopedPtrSetByte(p, prefixLen + @i, strByteAt(rawDict, @i));
+            i <- @i + 1
+        };
+        let j = cell 0;
+        while (@j < pad) {
+            scopedPtrSetByte(p, prefixLen + dLen + @j, 32);
+            j <- @j + 1
+        };
+        scopedPtrSetByte(p, prefixLen + dLen + pad, 10)
+    });
+    let fp = c_fopen(path, "wb");
+    if (ptrIsNull(fp)) Err(IoError("saveNpy: failed to open " + path))
+    else {
+        let wHdr = c_fwrite(hdrBuf, intToI64(1), intToI64(totalHdr), fp);
+        let payloadBytes = checkedByteSize(ca.numel, ca.elemSize)?;
+        let wBody =
+            if (payloadBytes > intToI64(0)) c_fwrite(ca.buf, intToI64(1), payloadBytes, fp)
+            else intToI64(0);
+        let closeRc = c_fclose(fp);
+        if (wHdr != intToI64(totalHdr) || wBody != payloadBytes || closeRc != 0) {
+            Err(IoError("saveNpy: write or flush failed for " + path))
+        } else Ok(())
+    }
+}
