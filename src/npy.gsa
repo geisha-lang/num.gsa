@@ -25,17 +25,24 @@ use num.array.{
 
 extern "fopen" def c_fopen(path: String, mode: String): Option Ptr
 extern "fwrite" def c_fwrite(buf: ScopedPtr, size: Int64, count: Int64, stream: Ptr): Int64
-extern "fclose" def c_fclose(stream: Ptr): Int
+extern "fclose" def c_raw_fclose(stream: Ptr): Int32
 extern noalloc "malloc" def c_malloc(sz: Int64): Option Ptr
 extern noalloc "free" def c_free(p: Ptr): Void
 extern noalloc "memcpy" def c_memcpy(dst: ScopedPtr, src: Ptr, n: Int64): Ptr
 
 // Direct system zlib (`-lz`) bindings for `.npz` Deflate decompression (LP64 `sizeof(z_stream) == 112`)
 extern "zlibVersion" def c_zlibVersion(): Ptr
-extern "inflateInit2_" def c_inflateInit2(strm: ScopedPtr, windowBits: Int, version: Ptr, streamSize: Int): Int
-extern "inflate" def c_inflate(strm: ScopedPtr, flush: Int): Int
-extern "inflateEnd" def c_inflateEnd(strm: ScopedPtr): Int
-extern noalloc "crc32" def c_crc32(crc: Int64, buf: Ptr, len: Int): Int64
+extern "inflateInit2_" def c_raw_inflateInit2(strm: ScopedPtr, windowBits: Int32, version: Ptr, streamSize: Int32): Int32
+extern "inflate" def c_raw_inflate(strm: ScopedPtr, flush: Int32): Int32
+extern "inflateEnd" def c_raw_inflateEnd(strm: ScopedPtr): Int32
+extern noalloc "crc32" def c_raw_crc32(crc: Int64, buf: Ptr, len: Int32): Int64
+
+def c_fclose(stream: Ptr): Int = i32ToInt(c_raw_fclose(stream))
+def c_inflateInit2(strm: ScopedPtr, windowBits: Int, version: Ptr, streamSize: Int): Int =
+    i32ToInt(c_raw_inflateInit2(strm, intToI32(windowBits), version, intToI32(streamSize)))
+def c_inflate(strm: ScopedPtr, flush: Int): Int = i32ToInt(c_raw_inflate(strm, intToI32(flush)))
+def c_inflateEnd(strm: ScopedPtr): Int = i32ToInt(c_raw_inflateEnd(strm))
+def c_crc32(crc: Int64, buf: Ptr, len: Int): Int64 = c_raw_crc32(crc, buf, intToI32(len))
 
 /// Parsed metadata header of a `.npy` file.
 pub data NpyHeader {

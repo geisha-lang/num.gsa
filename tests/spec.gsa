@@ -11,10 +11,13 @@ use num.array.{storageBuf, unsafeFromHostBuf, allocRawBytes}
 extern "fopen" def test_fopen(path: String, mode: String): Ptr
 extern "fread" def test_fread(buf: ScopedPtr, size: Int64, count: Int64, stream: Ptr): Int64
 extern "fwrite" def test_fwrite(buf: ScopedPtr, size: Int64, count: Int64, stream: Ptr): Int64
-extern "fseek" def test_fseek(stream: Ptr, offset: Int64, whence: Int): Int
+extern "fseek" def test_raw_fseek(stream: Ptr, offset: Int64, whence: Int32): Int32
 extern "ftell" def test_ftell(stream: Ptr): Int64
-extern "fclose" def test_fclose(stream: Ptr): Int
-extern noalloc "crc32" def test_crc32(crc: Int64, buf: ScopedPtr, len: Int): Int64
+extern "fclose" def test_raw_fclose(stream: Ptr): Int32
+extern noalloc "crc32" def test_raw_crc32(crc: Int64, buf: ScopedPtr, len: Int32): Int64
+def test_fseek(stream: Ptr, offset: Int64, whence: Int): Int = i32ToInt(test_raw_fseek(stream, offset, intToI32(whence)))
+def test_fclose(stream: Ptr): Int = i32ToInt(test_raw_fclose(stream))
+def test_crc32(crc: Int64, buf: ScopedPtr, len: Int): Int64 = test_raw_crc32(crc, buf, intToI32(len))
 
 def readFileBytesTest(path: String): (ForeignPtr, Int) = {
     let fp = test_fopen(path, "rb");

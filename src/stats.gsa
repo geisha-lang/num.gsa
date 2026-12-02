@@ -13,8 +13,10 @@
 
 use std.math.{sqrt, floor, abs, pow}
 extern noalloc "fma" def c_fma(a: Float, b: Float, c: Float): Float
-extern noalloc "ilogb" def c_ilogb(x: Float): Int
-extern noalloc "ldexp" def c_ldexp(x: Float, exp: Int): Float
+extern noalloc "ilogb" def c_raw_ilogb(x: Float): Int32
+extern noalloc "ldexp" def c_raw_ldexp(x: Float, exp: Int32): Float
+def c_ilogb(x: Float): Int = i32ToInt(c_raw_ilogb(x))
+def c_ldexp(x: Float, exp: Int): Float = c_raw_ldexp(x, intToI32(exp))
 use num.dtype.{
     NumErr, ShapeMismatch, RankMismatch, InvalidArgument, CapacityOverflow,
     Dof, Pop, Sample, Order, Asc, Desc, TieMethod, TieAvg, TieMin, TieFirst,

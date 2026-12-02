@@ -27,59 +27,145 @@ use num.array.{
 // Direct CBLAS & Fortran LAPACK `extern noalloc` Bindings (Zero C Glue)
 // ============================================================================
 
-extern noalloc "cblas_dgemm" def c_dgemm(
+extern noalloc "cblas_dgemm" def c_raw_dgemm(
+    order: Int32, transA: Int32, transB: Int32,
+    m: Int32, n: Int32, k: Int32,
+    alpha: Float, a: ScopedPtr, lda: Int32,
+    b: ScopedPtr, ldb: Int32,
+    beta: Float, c: ScopedPtr, ldc: Int32
+): Void
+
+extern noalloc "cblas_sgemm" def c_raw_sgemm(
+    order: Int32, transA: Int32, transB: Int32,
+    m: Int32, n: Int32, k: Int32,
+    alpha: Float32, a: ScopedPtr, lda: Int32,
+    b: ScopedPtr, ldb: Int32,
+    beta: Float32, c: ScopedPtr, ldc: Int32
+): Void
+
+extern noalloc "cblas_dgemv" def c_raw_dgemv(
+    order: Int32, transA: Int32,
+    m: Int32, n: Int32,
+    alpha: Float, a: ScopedPtr, lda: Int32,
+    x: ScopedPtr, incX: Int32,
+    beta: Float, y: ScopedPtr, incY: Int32
+): Void
+
+extern noalloc "cblas_sgemv" def c_raw_sgemv(
+    order: Int32, transA: Int32,
+    m: Int32, n: Int32,
+    alpha: Float32, a: ScopedPtr, lda: Int32,
+    x: ScopedPtr, incX: Int32,
+    beta: Float32, y: ScopedPtr, incY: Int32
+): Void
+
+extern noalloc "cblas_dsyrk" def c_raw_dsyrk(
+    order: Int32, uplo: Int32, trans: Int32,
+    n: Int32, k: Int32,
+    alpha: Float, a: ScopedPtr, lda: Int32,
+    beta: Float, c: ScopedPtr, ldc: Int32
+): Void
+
+extern noalloc "cblas_ssyrk" def c_raw_ssyrk(
+    order: Int32, uplo: Int32, trans: Int32,
+    n: Int32, k: Int32,
+    alpha: Float32, a: ScopedPtr, lda: Int32,
+    beta: Float32, c: ScopedPtr, ldc: Int32
+): Void
+
+extern noalloc "cblas_ddot" def c_raw_ddot(
+    n: Int32, x: ScopedPtr, incX: Int32, y: ScopedPtr, incY: Int32
+): Float
+
+extern noalloc "cblas_sdot" def c_raw_sdot(
+    n: Int32, x: ScopedPtr, incX: Int32, y: ScopedPtr, incY: Int32
+): Float32
+
+def c_dgemm(
     order: Int, transA: Int, transB: Int,
     m: Int, n: Int, k: Int,
     alpha: Float, a: ScopedPtr, lda: Int,
     b: ScopedPtr, ldb: Int,
     beta: Float, c: ScopedPtr, ldc: Int
-): Void
+): Void = c_raw_dgemm(
+    intToI32(order), intToI32(transA), intToI32(transB),
+    intToI32(m), intToI32(n), intToI32(k),
+    alpha, a, intToI32(lda),
+    b, intToI32(ldb),
+    beta, c, intToI32(ldc)
+)
 
-extern noalloc "cblas_sgemm" def c_sgemm(
+def c_sgemm(
     order: Int, transA: Int, transB: Int,
     m: Int, n: Int, k: Int,
     alpha: Float32, a: ScopedPtr, lda: Int,
     b: ScopedPtr, ldb: Int,
     beta: Float32, c: ScopedPtr, ldc: Int
-): Void
+): Void = c_raw_sgemm(
+    intToI32(order), intToI32(transA), intToI32(transB),
+    intToI32(m), intToI32(n), intToI32(k),
+    alpha, a, intToI32(lda),
+    b, intToI32(ldb),
+    beta, c, intToI32(ldc)
+)
 
-extern noalloc "cblas_dgemv" def c_dgemv(
+def c_dgemv(
     order: Int, transA: Int,
     m: Int, n: Int,
     alpha: Float, a: ScopedPtr, lda: Int,
     x: ScopedPtr, incX: Int,
     beta: Float, y: ScopedPtr, incY: Int
-): Void
+): Void = c_raw_dgemv(
+    intToI32(order), intToI32(transA),
+    intToI32(m), intToI32(n),
+    alpha, a, intToI32(lda),
+    x, intToI32(incX),
+    beta, y, intToI32(incY)
+)
 
-extern noalloc "cblas_sgemv" def c_sgemv(
+def c_sgemv(
     order: Int, transA: Int,
     m: Int, n: Int,
     alpha: Float32, a: ScopedPtr, lda: Int,
     x: ScopedPtr, incX: Int,
     beta: Float32, y: ScopedPtr, incY: Int
-): Void
+): Void = c_raw_sgemv(
+    intToI32(order), intToI32(transA),
+    intToI32(m), intToI32(n),
+    alpha, a, intToI32(lda),
+    x, intToI32(incX),
+    beta, y, intToI32(incY)
+)
 
-extern noalloc "cblas_dsyrk" def c_dsyrk(
+def c_dsyrk(
     order: Int, uplo: Int, trans: Int,
     n: Int, k: Int,
     alpha: Float, a: ScopedPtr, lda: Int,
     beta: Float, c: ScopedPtr, ldc: Int
-): Void
+): Void = c_raw_dsyrk(
+    intToI32(order), intToI32(uplo), intToI32(trans),
+    intToI32(n), intToI32(k),
+    alpha, a, intToI32(lda),
+    beta, c, intToI32(ldc)
+)
 
-extern noalloc "cblas_ssyrk" def c_ssyrk(
+def c_ssyrk(
     order: Int, uplo: Int, trans: Int,
     n: Int, k: Int,
     alpha: Float32, a: ScopedPtr, lda: Int,
     beta: Float32, c: ScopedPtr, ldc: Int
-): Void
+): Void = c_raw_ssyrk(
+    intToI32(order), intToI32(uplo), intToI32(trans),
+    intToI32(n), intToI32(k),
+    alpha, a, intToI32(lda),
+    beta, c, intToI32(ldc)
+)
 
-extern noalloc "cblas_ddot" def c_ddot(
-    n: Int, x: ScopedPtr, incX: Int, y: ScopedPtr, incY: Int
-): Float
+def c_ddot(n: Int, x: ScopedPtr, incX: Int, y: ScopedPtr, incY: Int): Float =
+    c_raw_ddot(intToI32(n), x, intToI32(incX), y, intToI32(incY))
 
-extern noalloc "cblas_sdot" def c_sdot(
-    n: Int, x: ScopedPtr, incX: Int, y: ScopedPtr, incY: Int
-): Float32
+def c_sdot(n: Int, x: ScopedPtr, incX: Int, y: ScopedPtr, incY: Int): Float32 =
+    c_raw_sdot(intToI32(n), x, intToI32(incX), y, intToI32(incY))
 
 // Fortran LAPACK (32-bit LP64 integer ABI)
 
