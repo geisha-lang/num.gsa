@@ -1,7 +1,7 @@
 // Elementwise arithmetic, explicit broadcasting, masking, and IEEE-754 reductions (`num.ops`).
 //
 // Design principles:
-// - Arithmetic (`add`/`sub`/`mul`/`div`, scalar & row/col broadcasts) reuses Geisha's
+// - Arithmetic (`add`/`sub`/`mul`/`div`, scalar & row/col broadcasts) reuses Sidra's
 //   built-in `Add`/`Sub`/`Mul`/`Div` concepts — works on `Float`, `Float32`, `Int`, and `Int64`.
 // - No silent broadcasting footguns: binary ops require exact shape match and return
 //   `Result (NdArray a) NumErr`.

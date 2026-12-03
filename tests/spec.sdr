@@ -1,5 +1,5 @@
 // Comprehensive unit, mathematical-identity, `.npy` roundtrip, and Astra
-// regression probe test suite (`num.gsa`).
+// regression probe test suite (`num.sdr`).
 
 use std.math.{abs}
 use std.str.{i64ToStr}
@@ -539,9 +539,9 @@ def testStatsAndRolling(): Void = {
 
 def testNpyRoundtrip(): Void = {
     let tag = i64ToStr(monotonicNanos());
-    let pathF64 = "/tmp/geisha_num_test_" + tag + "_f64.npy";
-    let pathF32 = "/tmp/geisha_num_test_" + tag + "_f32.npy";
-    let pathBadShape = "/tmp/geisha_num_test_" + tag + "_bad.npy";
+    let pathF64 = "/tmp/sidra_num_test_" + tag + "_f64.npy";
+    let pathF32 = "/tmp/sidra_num_test_" + tag + "_f32.npy";
+    let pathBadShape = "/tmp/sidra_num_test_" + tag + "_bad.npy";
     let m: NdArray Float = expectOk(mat([
         [1.5, -2.25, 3.75],
         [4.0, 0.0, 99.125],
@@ -570,7 +570,7 @@ def testNpyRoundtrip(): Void = {
     assert(approx(f32ToFloat(expectOk(get2(loaded32, 1, 2))), 99.125, 1.0e-5));
 
     // Astra regression: double-quoted valid header accepted, invalid `(2)` 1D shape rejected
-    let pathDblQuote = "/tmp/geisha_num_test_" + tag + "_dbl.npy";
+    let pathDblQuote = "/tmp/sidra_num_test_" + tag + "_dbl.npy";
     writeRawNpyV1(pathDblQuote, "{\"descr\": \"<f8\", \"fortran_order\": False, \"shape\": (0,), }\n");
     let dblHdr = expectOk(inspectNpy(pathDblQuote));
     assert(dblHdr.dtype == F64);
@@ -579,13 +579,13 @@ def testNpyRoundtrip(): Void = {
     assert(expectErr(inspectNpy(pathBadShape)));
 
     // Astra Round 2 regression: trailing garbage after boolean value rejected
-    let pathBadBool = "/tmp/geisha_num_test_" + tag + "_badbool.npy";
+    let pathBadBool = "/tmp/sidra_num_test_" + tag + "_badbool.npy";
     writeRawNpyV1(pathBadBool, "{'descr': '<f8', 'fortran_order': False garbage, 'shape': (0,), }\n");
     assert(expectErr(inspectNpy(pathBadBool)));
 
     // Astra PR #3 regression: empty Fortran-order (0, 3) and (3, 0) are C-contiguous & reshapeable
-    let pathEmptyF1 = "/tmp/geisha_num_test_" + tag + "_emptyf1.npy";
-    let pathEmptyF2 = "/tmp/geisha_num_test_" + tag + "_emptyf2.npy";
+    let pathEmptyF1 = "/tmp/sidra_num_test_" + tag + "_emptyf1.npy";
+    let pathEmptyF2 = "/tmp/sidra_num_test_" + tag + "_emptyf2.npy";
     writeRawNpyV1(pathEmptyF1, "{'descr': '<f8', 'fortran_order': True, 'shape': (0, 3), }\n");
     writeRawNpyV1(pathEmptyF2, "{'descr': '<f8', 'fortran_order': True, 'shape': (3, 0), }\n");
     let ef1: NdArray Float = expectOk(loadNpy(pathEmptyF1));
@@ -746,12 +746,12 @@ def testV02Features(): Void = {
 
 def testNpzRoundtrip(): Void = {
     let tag = i64ToStr(monotonicNanos());
-    let tmpNpy = "/tmp/geisha_num_npz_src_" + tag + ".npy";
-    let pStored = "/tmp/geisha_num_test_" + tag + "_stored.npz";
-    let pDeflate = "/tmp/geisha_num_test_" + tag + "_deflate.npz";
-    let pBadCrc = "/tmp/geisha_num_test_" + tag + "_badcrc.npz";
-    let pBadComp = "/tmp/geisha_num_test_" + tag + "_badcomp.npz";
-    let pBadTrail = "/tmp/geisha_num_test_" + tag + "_badtrail.npz";
+    let tmpNpy = "/tmp/sidra_num_npz_src_" + tag + ".npy";
+    let pStored = "/tmp/sidra_num_test_" + tag + "_stored.npz";
+    let pDeflate = "/tmp/sidra_num_test_" + tag + "_deflate.npz";
+    let pBadCrc = "/tmp/sidra_num_test_" + tag + "_badcrc.npz";
+    let pBadComp = "/tmp/sidra_num_test_" + tag + "_badcomp.npz";
+    let pBadTrail = "/tmp/sidra_num_test_" + tag + "_badtrail.npz";
 
     let arr = expectOk(mat([[1.25, -2.5], [3.75, 4.0]]));
     let _ = expectOk(saveNpy(tmpNpy, arr));
@@ -820,5 +820,5 @@ def main(): Void = {
     testNpyRoundtrip();
     testV02Features();
     testNpzRoundtrip();
-    printLn("num.gsa: all tests passed!")
+    printLn("num.sdr: all tests passed!")
 }

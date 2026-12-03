@@ -238,7 +238,7 @@ pub def shapeList(a: NdArray a): List Int = {
 /// Whether the array is C-contiguous (row-major).
 pub def isContiguous(a: NdArray a): Bool = a.contiguous
 
-/// Underlying `ForeignPtr` storage for zero-copy interop with `tensor.gsa` / `kernel.gsa`.
+/// Underlying `ForeignPtr` storage for zero-copy interop with `tensor.sdr` / `kernel.sdr`.
 /// Always ensure `isContiguous(a)` and `byteOffset(a) == 0` (e.g. via `contiguous(a)`)
 /// before handing to external APIs, and never mutate through the returned buffer.
 pub def storageBuf(a: NdArray a): ForeignPtr = a.buf
@@ -754,7 +754,7 @@ pub def (Scalar a) => toFloat64(a: NdArray a): NdArray Float = {
     unsafeFreeze(out)
 }
 
-/// Cast `NdArray Float` (f64) to `NdArray Float32` (f32) — ideal before zero-copy handoff to `tensor.gsa`.
+/// Cast `NdArray Float` (f64) to `NdArray Float32` (f32) — ideal before zero-copy handoff to `tensor.sdr`.
 pub def toFloat32(a: NdArray Float): NdArray Float32 = {
     let out: MutNdArray Float32 = match mutUninitShape(a.shape) {
         Ok(m) -> m,

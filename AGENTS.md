@@ -1,12 +1,12 @@
-# AGENTS.md — Architecture & Maintenance Rules (`num.gsa`)
+# AGENTS.md — Architecture & Maintenance Rules (`num.sdr`)
 
-Geisha-idiomatic CPU numerical arrays, BLAS/LAPACK linear algebra, NaN-aware statistics, and `.npy` I/O.
+Sidra-idiomatic CPU numerical arrays, BLAS/LAPACK linear algebra, NaN-aware statistics, and `.npy` I/O.
 
 ## Design Boundaries
 
-- **CPU numerical layer only**: No reverse-mode autograd (belongs in `tensor.gsa`), no GPU shader/kernel compilation (belongs in `kernel.gsa`), no SQL/DataFrame relational engine (belongs in `tabular.gsa`).
-- **Zero custom C code**: Keep all array kernels, sorting, statistics, and `.npy` parsing in pure Geisha (`ForeignPtr` / `ScopedPtr` / `std.simd`). Use direct `extern noalloc` bindings + `[[target.native.when]]` in `geisha.toml` for platform BLAS/LAPACK.
-- **Geisha Taste**:
+- **CPU numerical layer only**: No reverse-mode autograd (belongs in `tensor.sdr`), no GPU shader/kernel compilation (belongs in `kernel.sdr`), no SQL/DataFrame relational engine (belongs in `tabular.sdr`).
+- **Zero custom C code**: Keep all array kernels, sorting, statistics, and `.npy` parsing in pure Sidra (`ForeignPtr` / `ScopedPtr` / `std.simd`). Use direct `extern noalloc` bindings + `[[target.native.when]]` in `sidra.toml` for platform BLAS/LAPACK.
+- **Sidra Taste**:
   - Zero `Mk*` constructor prefixes; use single-constructor record shorthands (`Cholesky`, `Eigh`, `Svd`, `Lstsq`, `NpyHeader`).
   - No silent broadcasting or silent `NaN` swallowing on singular/non-SPD systems: return `Result _ NumErr`.
   - Keep `NdArray a` strictly immutable; isolate in-place writes to `MutNdArray a`.
@@ -15,7 +15,7 @@ Geisha-idiomatic CPU numerical arrays, BLAS/LAPACK linear algebra, NaN-aware sta
 ## Verification
 
 ```sh
-MACOSX_DEPLOYMENT_TARGET=14.0 geisha check
-MACOSX_DEPLOYMENT_TARGET=14.0 geisha verify
-MACOSX_DEPLOYMENT_TARGET=14.0 geisha test
+MACOSX_DEPLOYMENT_TARGET=14.0 sidra check
+MACOSX_DEPLOYMENT_TARGET=14.0 sidra verify
+MACOSX_DEPLOYMENT_TARGET=14.0 sidra test
 ```

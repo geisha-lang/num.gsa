@@ -1,7 +1,7 @@
 name = "num"
-version = "0.2.1"
+version = "0.3.0"
 src_dir = "src"
-tests = ["tests/spec.gsa"]
+tests = ["tests/spec.sdr"]
 
 [target.native]
 c_flags = ["-O2"]

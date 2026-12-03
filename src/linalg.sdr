@@ -3,7 +3,7 @@
 // Calls Apple Accelerate (macOS) or OpenBLAS + LAPACK (Linux) directly via
 // `extern noalloc` with `ForeignPtr` -> `ScopedPtr` auto-borrowing.
 //
-// Geisha-idiomatic API:
+// Sidra-idiomatic API:
 // - `concept (Real a) => BlasFloat a` dispatches `matmul`, `matvec`, `gramMatrix`,
 //   and `blasDot` statically for both `Float` (f64) and `Float32` (f32).
 // - Decompositions return named record ADTs (`Cholesky`, `Eigh`, `Svd`, `Lstsq`)

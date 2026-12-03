@@ -1,4 +1,4 @@
-// 100% Pure-Geisha NumPy `.npy` (v1.0 / v2.0) reader & writer (`num.npy`).
+// 100% Pure-Sidra NumPy `.npy` (v1.0 / v2.0) reader & writer (`num.npy`).
 //
 // Zero custom C code:
 // - Reads via `sys.fs.withMmap` with 64-bit safe byte offsets (no 2 GiB truncation).
@@ -12,7 +12,9 @@
 use std.option.{Option, Some, None}
 use std.list.{listRev}
 use std.str.{intToStr, parseInt}
-use sys.fs.{Mmap, withMmap, mmapLen, mmapByteAt64}
+use sys.fs.{Mmap, withMmap, mmapLen, mmapByteAt64, mmapSliceToString, mmapReadBytes}
+use std.bytes.{bytesWithPtr}
+use sys.ffi.{scopedCopyBytes}
 use num.dtype.{
     DType, F64, F32, I64, I32, Bool8, dtypeDescr,
     NumErr, DTypeMismatch, InvalidNpy, IoError, CapacityOverflow,
@@ -29,6 +31,28 @@ extern "fclose" def c_raw_fclose(stream: Ptr): Int32
 extern noalloc "malloc" def c_malloc(sz: Int64): Option Ptr
 extern noalloc "free" def c_free(p: Ptr): Void
 extern noalloc "memcpy" def c_memcpy(dst: ScopedPtr, src: Ptr, n: Int64): Ptr
+extern noalloc "memcpy" def c_memcpy_from_scoped(dst: Ptr, src: ScopedPtr, n: Int64): Ptr
+
+def withMmapSlicePtr(mm: Mmap, off: Int, len: Int, f: (Ptr) -> a): a = {
+    let bs = mmapReadBytes(mm, off, len);
+    match c_malloc(if (len > 0) len else 1) {
+        Some(raw) -> {
+            if (len > 0) {
+                bytesWithPtr(bs, (sp, _) -> {
+                    let _ = c_memcpy_from_scoped(raw, sp, len);
+                    ()
+                })
+            } else ();
+            let res = f(raw);
+            c_free(raw);
+            res
+        },
+        None -> {
+            let raw = ptrAllocBytes(if (len > 0) len else 1);
+            f(raw)
+        },
+    }
+}
 
 // Direct system zlib (`-lz`) bindings for `.npz` Deflate decompression (LP64 `sizeof(z_stream) == 112`)
 extern "zlibVersion" def c_zlibVersion(): Ptr
@@ -55,7 +79,7 @@ pub data NpyHeader {
 }
 
 // ============================================================================
-// Header Parsing (Pure Geisha, Accepts Single/Double Quotes & Strict Tuples)
+// Header Parsing (Pure Sidra, Accepts Single/Double Quotes & Strict Tuples)
 // ============================================================================
 
 def parseDescr(s: String): Result DType NumErr =
@@ -258,7 +282,7 @@ def parseHeaderFromMmap(mm: Mmap): Result NpyHeader NumErr = {
                 } else if (hdrLen > intToI64(i32MaxVal()) || hdrLen > totalLen - hdrStart) {
                     Err(InvalidNpy("truncated or oversized .npy header"))
                 } else {
-                    let hdrStr = ptrSliceToString(ptrOffset64(mm.ptr, hdrStart), i64ToInt(hdrLen));
+                    let hdrStr = mmapSliceToString(mm, hdrStart, hdrLen);
                     let descrStr = extractQuotedAfter(hdrStr, "descr")?;
                     let dt = parseDescr(descrStr)?;
                     let fortran = extractBoolAfter(hdrStr, "fortran_order")?;
@@ -342,11 +366,10 @@ pub def (NpyCodec a) => loadNpy(path: String): Result (NdArray a) NumErr = {
             } else {
                 let out: MutNdArray a = mutUninitShape(sh)?;
                 if (needBytes > intToI64(0)) {
-                    let srcPtr = ptrOffset64(mm.ptr, hdr.dataOffset);
-                    withForeignPtr(out.buf, (pd) -> {
-                        let _ = c_memcpy(pd, srcPtr, needBytes);
-                        ()
-                    })
+                    let bs = mmapReadBytes(mm, hdr.dataOffset, needBytes);
+                    bytesWithPtr(bs, (sp, _) -> withForeignPtr(out.buf, (pd) -> {
+                        scopedCopyBytes(pd, 0, sp, 0, needBytes)
+                    }))
                 } else ();
                 Ok(wrapLoadedBuffer(out, sh, n, es, hdr.fortranOrder))
             }
@@ -435,7 +458,7 @@ pub def (NpyCodec a) => saveNpy(path: String, a: NdArray a): Result Void NumErr 
 }
 
 // ============================================================================
-// Pure-Geisha `.npz` (ZIP Archive of `.npy` Members) Reader (Stored + Deflate)
+// Pure-Sidra `.npz` (ZIP Archive of `.npy` Members) Reader (Stored + Deflate)
 // ============================================================================
 
 data ZipEntry {
@@ -535,7 +558,7 @@ def parseZipCentralDir(mm: Mmap): Result (Int64, List ZipEntry) NumErr = {
                 } else if (@cur + entrySize > cdEnd) {
                     err <- Some(InvalidNpy("truncated ZIP entry in .npz"))
                 } else {
-                    let nm = ptrSliceToString(ptrOffset64(mm.ptr, @cur + intToI64(46)), nameLen);
+                    let nm = mmapSliceToString(mm, @cur + intToI64(46), nameLen);
                     entries <- Cons(ZipEntry {
                         name: nm,
                         method: meth,
@@ -793,7 +816,7 @@ def locateNpzMember(mm: Mmap, path: String, member: String): Result (ZipEntry, I
                     Err(InvalidNpy("loadNpz: local header method does not match central directory"))
                 } else if (nameEnd > cdOff || dataPos > cdOff || e.compSize > cdOff - dataPos) {
                     Err(InvalidNpy("loadNpz: local member exceeds central directory boundary"))
-                } else if (ptrSliceToString(ptrOffset64(mm.ptr, e.lfhOff + intToI64(30)), lNameLen) != e.name) {
+                } else if (mmapSliceToString(mm, e.lfhOff + intToI64(30), lNameLen) != e.name) {
                     Err(InvalidNpy("loadNpz: local header filename does not match central directory"))
                 } else {
                     Ok((e, dataPos))
@@ -829,16 +852,16 @@ pub def inspectNpz(path: String, member: String): Result NpyHeader NumErr =
             if (e.compSize != e.uncompSize) {
                 Err(InvalidNpy("inspectNpz: Stored member compSize != uncompSize"))
             } else {
-                parseNpyFromMem(ptrOffset64(mm.ptr, dataPos), e.compSize)
+                withMmapSlicePtr(mm, dataPos, e.compSize, (p) -> parseNpyFromMem(p, e.compSize))
             }
         } else if (e.method == 8) {
             let probeCap = if (e.uncompSize < intToI64(65536)) e.uncompSize else intToI64(65536);
-            let (pPtr, pLen) = decompressRawDeflatePrefix(ptrOffset64(mm.ptr, dataPos), e.compSize, probeCap)?;
+            let (pPtr, pLen) = withMmapSlicePtr(mm, dataPos, e.compSize, (p) -> decompressRawDeflatePrefix(p, e.compSize, probeCap))?;
             let needMore = probeCap < e.uncompSize && npyHeaderExceedsPrefix(pPtr, pLen);
             let res = if (needMore) Err(InvalidNpy("header exceeds prefix")) else parseNpyFromMem(pPtr, pLen);
             c_free(pPtr);
             if (needMore) {
-                let fullPtr = decompressRawDeflateToPtr(ptrOffset64(mm.ptr, dataPos), e.compSize, e.uncompSize)?;
+                let fullPtr = withMmapSlicePtr(mm, dataPos, e.compSize, (p) -> decompressRawDeflateToPtr(p, e.compSize, e.uncompSize))?;
                 let fullRes = parseNpyFromMem(fullPtr, e.uncompSize);
                 c_free(fullPtr);
                 fullRes
@@ -862,12 +885,13 @@ pub def (NpyCodec a) => loadNpz(path: String, member: String): Result (NdArray a
             if (e.compSize != e.uncompSize) {
                 Err(InvalidNpy("loadNpz: Stored member compSize != uncompSize"))
             } else {
-                let payloadPtr = ptrOffset64(mm.ptr, dataPos);
-                let _ = verifyCrc32(payloadPtr, e.compSize, e.crc32)?;
-                decodeNpyFromMem(payloadPtr, e.compSize)
+                withMmapSlicePtr(mm, dataPos, e.compSize, (payloadPtr) -> {
+                    let _ = verifyCrc32(payloadPtr, e.compSize, e.crc32)?;
+                    decodeNpyFromMem(payloadPtr, e.compSize)
+                })
             }
         } else if (e.method == 8) {
-            let rawPtr = decompressRawDeflateToPtr(ptrOffset64(mm.ptr, dataPos), e.compSize, e.uncompSize)?;
+            let rawPtr = withMmapSlicePtr(mm, dataPos, e.compSize, (p) -> decompressRawDeflateToPtr(p, e.compSize, e.uncompSize))?;
             let decoded = match verifyCrc32(rawPtr, e.uncompSize, e.crc32) {
                 Err(ce) -> Err(ce),
                 Ok(_) -> decodeNpyFromMem(rawPtr, e.uncompSize),

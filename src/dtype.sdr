@@ -1,9 +1,9 @@
 // Core scalar concepts, typed error ADT, and option ADTs (`num.dtype`).
 //
-// Geisha-idiomatic design:
+// Sidra-idiomatic design:
 // - `concept Scalar a` models unboxed off-heap storage (zero-dependency on `.npy`).
 // - `concept (Scalar a) => NpyCodec a` models `.npy` serialization independently.
-// - Arithmetic (`add`/`sub`/`mul`/`div`) reuses Geisha's built-in `Add`/`Sub`/`Mul`/`Div`.
+// - Arithmetic (`add`/`sub`/`mul`/`div`) reuses Sidra's built-in `Add`/`Sub`/`Mul`/`Div`.
 // - `concept (Scalar a) => Real a` covers floating-point transcendental & NaN semantics.
 // - All 64-bit byte offsets advance via `scopedPtrOffset64` (zero 32-bit truncation).
 
@@ -117,7 +117,7 @@ pub def nan64(): Float = 0.0 / 0.0
 /// Canonical IEEE-754 quiet NaN (`Float32` / f32).
 pub def nan32(): Float32 = floatToF32(0.0) / floatToF32(0.0)
 
-/// True iff `x` is NaN (uses `!(x == x)` since Geisha `!=` is ordered `fcmp one`).
+/// True iff `x` is NaN (uses `!(x == x)` since Sidra `!=` is ordered `fcmp one`).
 pub def isNan64(x: Float): Bool = !(x == x)
 
 /// True iff `x` is finite (not NaN and not +/-Inf).
@@ -225,15 +225,15 @@ pub instance Scalar Int64 {
     def scalarToFloat64(x: Int64): Float = i64ToFloat(x)
 }
 
-pub instance Scalar Int {
-    def scalarBytes(_x: Int): Int = 4
-    def scalarZero(): Int = 0
-    def scalarOne(): Int = 1
-    def scalarReadLe(p: ScopedPtr, byteOff: Int64): Int =
-        scopedPtrReadI32Le(scopedPtrOffset64(p, byteOff), 0)
-    def scalarWriteLe(p: ScopedPtr, byteOff: Int64, v: Int): Void =
-        scopedPtrWriteI32Le(scopedPtrOffset64(p, byteOff), 0, v)
-    def scalarToFloat64(x: Int): Float = intToFloat(x)
+instance Scalar Int32 {
+    def scalarBytes(_x: Int32): Int = 4
+    def scalarZero(): Int32 = 0i32
+    def scalarOne(): Int32 = 1i32
+    def scalarReadLe(p: ScopedPtr, byteOff: Int64): Int32 =
+        intToI32(scopedPtrReadI32Le(scopedPtrOffset64(p, byteOff), 0))
+    def scalarWriteLe(p: ScopedPtr, byteOff: Int64, v: Int32): Void =
+        scopedPtrWriteI32Le(scopedPtrOffset64(p, byteOff), 0, i32ToInt(v))
+    def scalarToFloat64(x: Int32): Float = intToFloat(i32ToInt(x))
 }
 
 pub instance Scalar Bool {
@@ -259,8 +259,8 @@ pub instance NpyCodec Int64 {
     def npyDType(_x: Int64): DType = I64
 }
 
-pub instance NpyCodec Int {
-    def npyDType(_x: Int): DType = I32
+instance NpyCodec Int32 {
+    def npyDType(_x: Int32): DType = I32
 }
 
 pub instance NpyCodec Bool {

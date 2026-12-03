@@ -1,4 +1,4 @@
-// Ergonomic, safe top-level facade for `num.gsa` (`use num.*` or `use num.{vec, matmul, ...}`).
+// Ergonomic, safe top-level facade for `num.sdr` (`use num.*` or `use num.{vec, matmul, ...}`).
 //
 // Low-level zero-copy buffer interop (`unsafeFromHostBuf`, `unsafeFreeze`,
 // `storageBuf`, `byteOffset`) lives in `num.array` so the default `num` facade

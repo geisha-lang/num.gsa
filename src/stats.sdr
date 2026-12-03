@@ -187,7 +187,7 @@ pub def (Scalar a) => nanMax(a: NdArray a): Option Float = {
 }
 
 // ============================================================================
-// Pure-Geisha O(N log N) Heapsort on `ScopedPtr` (64-bit Offset Safe)
+// Pure-Sidra O(N log N) Heapsort on `ScopedPtr` (64-bit Offset Safe)
 // ============================================================================
 
 def readIdxAt(idxP: ScopedPtr, pos: Int64): Int =
