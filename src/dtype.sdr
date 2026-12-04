@@ -202,8 +202,8 @@ pub instance Scalar Float {
     def scalarBytes(_x: Float): Int = 8
     def scalarZero(): Float = 0.0
     def scalarOne(): Float = 1.0
-    def scalarReadLe(p: ScopedPtr, byteOff: Int64): Float = scopedPtrReadF64Le64(p, byteOff)
-    def scalarWriteLe(p: ScopedPtr, byteOff: Int64, v: Float): Void = scopedPtrWriteF64Le64(p, byteOff, v)
+    def scalarReadLe(p: ScopedPtr, byteOff: Int64): Float = scopedPtrReadF64Le(p, byteOff)
+    def scalarWriteLe(p: ScopedPtr, byteOff: Int64, v: Float): Void = scopedPtrWriteF64Le(p, byteOff, v)
     def scalarToFloat64(x: Float): Float = x
 }
 
