@@ -650,7 +650,7 @@ pub def arange(start: Float, step: Float, n: Int): Result (NdArray Float) NumErr
         withForeignPtr(m.buf, (p) -> {
             let i = cell 0;
             while (@i < n) {
-                scopedPtrWriteF64Le64(p, intToI64(@i) * intToI64(8), start + intToFloat(@i) * step);
+                scopedPtrWriteF64Le(p, intToI64(@i) * intToI64(8), start + intToFloat(@i) * step);
                 i <- @i + 1
             }
         });
@@ -666,25 +666,25 @@ pub def linspace(start: Float, stop: Float, n: Int): Result (NdArray Float) NumE
         let m: MutNdArray Float = mutUninit([n])?;
         withForeignPtr(m.buf, (p) -> {
             if (n == 1) {
-                scopedPtrWriteF64Le64(p, intToI64(0), start)
+                scopedPtrWriteF64Le(p, intToI64(0), start)
             } else if (n > 1) {
                 if (start == stop) {
                     let i = cell 0;
                     while (@i < n) {
-                        scopedPtrWriteF64Le64(p, intToI64(@i) * intToI64(8), start);
+                        scopedPtrWriteF64Le(p, intToI64(@i) * intToI64(8), start);
                         i <- @i + 1
                     }
                 } else {
                     let denom = intToFloat(n - 1);
-                    scopedPtrWriteF64Le64(p, intToI64(0), start);
+                    scopedPtrWriteF64Le(p, intToI64(0), start);
                     let i = cell 1;
                     while (@i < n - 1) {
                         let t = intToFloat(@i) / denom;
                         let v = (1.0 - t) * start + t * stop;
-                        scopedPtrWriteF64Le64(p, intToI64(@i) * intToI64(8), v);
+                        scopedPtrWriteF64Le(p, intToI64(@i) * intToI64(8), v);
                         i <- @i + 1
                     };
-                    scopedPtrWriteF64Le64(p, intToI64(n - 1) * intToI64(8), stop)
+                    scopedPtrWriteF64Le(p, intToI64(n - 1) * intToI64(8), stop)
                 }
             } else ()
         });
@@ -746,7 +746,7 @@ pub def (Scalar a) => toFloat64(a: NdArray a): NdArray Float = {
             while (@i < n) {
                 let srcOff = logicalToElemOffset(a, @i) * es64;
                 let v: a = scalarReadLe(ps, srcOff);
-                scopedPtrWriteF64Le64(pd, @i * intToI64(8), scalarToFloat64(v));
+                scopedPtrWriteF64Le(pd, @i * intToI64(8), scalarToFloat64(v));
                 i <- @i + intToI64(1)
             }
         })
@@ -766,7 +766,7 @@ pub def toFloat32(a: NdArray Float): NdArray Float32 = {
             let i = cell intToI64(0);
             while (@i < n) {
                 let srcOff = logicalToElemOffset(a, @i) * intToI64(8);
-                let v = scopedPtrReadF64Le64(ps, srcOff);
+                let v = scopedPtrReadF64Le(ps, srcOff);
                 scopedPtrWriteF32Le64(pd, @i * intToI64(4), floatToF32(v));
                 i <- @i + intToI64(1)
             }

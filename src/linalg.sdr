@@ -483,8 +483,8 @@ def rowMajorToColMajorF64(a: NdArray Float): Result ForeignPtr NumErr = {
                 let c = cell 0;
                 while (@c < cols) {
                     let c64 = intToI64(@c);
-                    let v = scopedPtrReadF64Le64(ps, (a.offset + r64 * rs + c64 * cs) * intToI64(8));
-                    scopedPtrWriteF64Le64(pd, (c64 * rows64 + r64) * intToI64(8), v);
+                    let v = scopedPtrReadF64Le(ps, (a.offset + r64 * rs + c64 * cs) * intToI64(8));
+                    scopedPtrWriteF64Le(pd, (c64 * rows64 + r64) * intToI64(8), v);
                     c <- @c + 1
                 };
                 r <- @r + 1
@@ -506,8 +506,8 @@ def colMajorToRowMajorF64(colBuf: ForeignPtr, rows: Int, cols: Int): Result (NdA
                 let c = cell 0;
                 while (@c < cols) {
                     let c64 = intToI64(@c);
-                    let v = scopedPtrReadF64Le64(ps, (c64 * rows64 + r64) * intToI64(8));
-                    scopedPtrWriteF64Le64(pd, (r64 * cols64 + c64) * intToI64(8), v);
+                    let v = scopedPtrReadF64Le(ps, (c64 * rows64 + r64) * intToI64(8));
+                    scopedPtrWriteF64Le(pd, (r64 * cols64 + c64) * intToI64(8), v);
                     c <- @c + 1
                 };
                 r <- @r + 1
@@ -668,7 +668,7 @@ pub def cholesky(a: NdArray Float): Result Cholesky NumErr = {
                         let r64 = intToI64(@r);
                         let c = cell (@r + 1);
                         while (@c < n) {
-                            scopedPtrWriteF64Le64(p, (r64 * n64 + intToI64(@c)) * intToI64(8), 0.0);
+                            scopedPtrWriteF64Le(p, (r64 * n64 + intToI64(@c)) * intToI64(8), 0.0);
                             c <- @c + 1
                         };
                         r <- @r + 1
@@ -815,7 +815,7 @@ pub def svd(a: NdArray Float): Result Svd NumErr = {
                 scopedPtrWriteI32Le(meta, 20, k);
                 scopedPtrWriteI32Le(meta, 24, -1);
                 scopedPtrWriteI32Le(meta, 28, 0);
-                scopedPtrWriteF64Le64(meta, intToI64(32), 0.0);
+                scopedPtrWriteF64Le(meta, intToI64(32), 0.0);
                 c_dgesdd(
                     scopedPtrOffset(meta, 0),
                     scopedPtrOffset(meta, 4),
@@ -832,7 +832,7 @@ pub def svd(a: NdArray Float): Result Svd NumErr = {
                     iwork,
                     scopedPtrOffset(meta, 28)
                 );
-                (scopedPtrReadI32Le(meta, 28), scopedPtrReadF64Le64(meta, intToI64(32)))
+                (scopedPtrReadI32Le(meta, 28), scopedPtrReadF64Le(meta, intToI64(32)))
             });
             if (qInfo != 0) {
                 Err(InvalidArgument("svd: workspace query failed (info=" + intToStr(qInfo) + ")"))
@@ -903,7 +903,7 @@ pub def lstsq(a: NdArray Float, b: NdArray Float): Result Lstsq NumErr = {
                     scopedPtrCopyBytes(pd, intToI64(0), ps, intToI64(0), intToI64(m) * intToI64(8));
                     let i = cell m;
                     while (@i < ldb) {
-                        scopedPtrWriteF64Le64(pd, intToI64(@i) * intToI64(8), 0.0);
+                        scopedPtrWriteF64Le(pd, intToI64(@i) * intToI64(8), 0.0);
                         i <- @i + 1
                     }
                 })
@@ -918,8 +918,8 @@ pub def lstsq(a: NdArray Float, b: NdArray Float): Result Lstsq NumErr = {
                 scopedPtrWriteI32Le(meta, 20, 0);
                 scopedPtrWriteI32Le(meta, 24, -1);
                 scopedPtrWriteI32Le(meta, 28, 0);
-                scopedPtrWriteF64Le64(meta, intToI64(32), -1.0);
-                scopedPtrWriteF64Le64(meta, intToI64(40), 0.0);
+                scopedPtrWriteF64Le(meta, intToI64(32), -1.0);
+                scopedPtrWriteF64Le(meta, intToI64(40), 0.0);
                 withAlloca(4, (iwq) -> {
                     scopedPtrWriteI32Le(iwq, 0, 0);
                     c_dgelsd(
@@ -938,7 +938,7 @@ pub def lstsq(a: NdArray Float, b: NdArray Float): Result Lstsq NumErr = {
                         iwq,
                         scopedPtrOffset(meta, 28)
                     );
-                    (scopedPtrReadI32Le(meta, 28), scopedPtrReadF64Le64(meta, intToI64(40)), scopedPtrReadI32Le(iwq, 0))
+                    (scopedPtrReadI32Le(meta, 28), scopedPtrReadF64Le(meta, intToI64(40)), scopedPtrReadI32Le(iwq, 0))
                 })
             });
             if (qInfo != 0) {
@@ -958,7 +958,7 @@ pub def lstsq(a: NdArray Float, b: NdArray Float): Result Lstsq NumErr = {
                     scopedPtrWriteI32Le(meta, 20, 0);
                     scopedPtrWriteI32Le(meta, 24, lwork);
                     scopedPtrWriteI32Le(meta, 28, 0);
-                    scopedPtrWriteF64Le64(meta, intToI64(32), -1.0);
+                    scopedPtrWriteF64Le(meta, intToI64(32), -1.0);
                     c_dgelsd(
                         scopedPtrOffset(meta, 0),
                         scopedPtrOffset(meta, 4),
@@ -1008,7 +1008,7 @@ pub def olsResid(x: NdArray Float, y: NdArray Float): Result OlsResid NumErr = {
                 let i = cell 0;
                 while (@i < m) {
                     let off = intToI64(@i) * intToI64(8);
-                    scopedPtrWriteF64Le64(pd, off, scopedPtrReadF64Le64(py, off) - scopedPtrReadF64Le64(pp, off));
+                    scopedPtrWriteF64Le(pd, off, scopedPtrReadF64Le(py, off) - scopedPtrReadF64Le(pp, off));
                     i <- @i + 1
                 }
             })
@@ -1043,7 +1043,7 @@ pub def psdFactor(cov: NdArray Float, eigFloor: Float): Result (NdArray Float) N
                     let r64 = intToI64(@r);
                     let c = cell @r;
                     while (@c < cols && @ok) {
-                        let v = scopedPtrReadF64Le64(pm, (cov.offset + r64 * rs + intToI64(@c) * cs) * intToI64(8));
+                        let v = scopedPtrReadF64Le(pm, (cov.offset + r64 * rs + intToI64(@c) * cs) * intToI64(8));
                         if (!isFinite64(v)) ok <- false else ();
                         c <- @c + 1
                     };
@@ -1065,7 +1065,7 @@ pub def psdFactor(cov: NdArray Float, eigFloor: Float): Result (NdArray Float) N
                             let c = cell 0;
                             while (@c < n && !@bad) {
                                 let c64 = intToI64(@c);
-                                let ev = scopedPtrReadF64Le64(pw, c64 * intToI64(8));
+                                let ev = scopedPtrReadF64Le(pw, c64 * intToI64(8));
                                 if (!isFinite64(ev)) {
                                     bad <- true
                                 } else {
@@ -1074,7 +1074,7 @@ pub def psdFactor(cov: NdArray Float, eigFloor: Float): Result (NdArray Float) N
                                     let r = cell 0;
                                     while (@r < n) {
                                         let off = (intToI64(@r) * n64 + c64) * intToI64(8);
-                                        scopedPtrWriteF64Le64(pd, off, scopedPtrReadF64Le64(pv, off) * s);
+                                        scopedPtrWriteF64Le(pd, off, scopedPtrReadF64Le(pv, off) * s);
                                         r <- @r + 1
                                     };
                                     c <- @c + 1
@@ -1112,7 +1112,7 @@ pub def ridge(x: NdArray Float, y: NdArray Float, lambda: Float): Result (NdArra
                     let i = cell intToI64(0);
                     while (@i < p64) {
                         let off = (@i * p64 + @i) * intToI64(8);
-                        scopedPtrWriteF64Le64(pd, off, scopedPtrReadF64Le64(pd, off) + lambda);
+                        scopedPtrWriteF64Le(pd, off, scopedPtrReadF64Le(pd, off) + lambda);
                         i <- @i + intToI64(1)
                     }
                 })
@@ -1165,7 +1165,7 @@ pub def det(a: NdArray Float): Result Float NumErr = {
                         let i = cell 0;
                         while (@i < n) {
                             let i64 = intToI64(@i);
-                            acc <- @acc * scopedPtrReadF64Le64(pa, (i64 * n64 + i64) * intToI64(8));
+                            acc <- @acc * scopedPtrReadF64Le(pa, (i64 * n64 + i64) * intToI64(8));
                             if (scopedPtrReadI32Le(pp, @i * 4) != @i + 1) swaps <- @swaps + 1 else ();
                             i <- @i + 1
                         };
