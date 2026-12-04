@@ -63,19 +63,19 @@ def (Scalar a) => binopImpl(a: NdArray a, b: NdArray a, f: (a, a) -> a): Result 
 }
 
 /// Elementwise addition (exact shape match; works for `Float`, `Float32`, `Int`, `Int64`).
-pub def (Scalar a, Add a) => add(a: NdArray a, b: NdArray a): Result (NdArray a) NumErr =
+pub def (Scalar a, Add a a a) => add(a: NdArray a, b: NdArray a): Result (NdArray a) NumErr =
     binopImpl(a, b, (x, y) -> x + y)
 
 /// Elementwise subtraction (exact shape match).
-pub def (Scalar a, Sub a) => sub(a: NdArray a, b: NdArray a): Result (NdArray a) NumErr =
+pub def (Scalar a, Sub a a a) => sub(a: NdArray a, b: NdArray a): Result (NdArray a) NumErr =
     binopImpl(a, b, (x, y) -> x - y)
 
 /// Elementwise multiplication (exact shape match).
-pub def (Scalar a, Mul a) => mul(a: NdArray a, b: NdArray a): Result (NdArray a) NumErr =
+pub def (Scalar a, Mul a a a) => mul(a: NdArray a, b: NdArray a): Result (NdArray a) NumErr =
     binopImpl(a, b, (x, y) -> x * y)
 
 /// Elementwise division (exact shape match).
-pub def (Scalar a, Div a) => div(a: NdArray a, b: NdArray a): Result (NdArray a) NumErr =
+pub def (Scalar a, Div a a a) => div(a: NdArray a, b: NdArray a): Result (NdArray a) NumErr =
     binopImpl(a, b, (x, y) -> x / y)
 
 /// Elementwise NaN-propagating minimum (exact shape match).
@@ -124,10 +124,10 @@ pub def (Scalar a, Scalar b) => mapElem(a: NdArray a, f: a -> b): NdArray b = {
     unsafeFreeze(out)
 }
 
-pub def (Scalar a, Add a) => addScalar(a: NdArray a, s: a): NdArray a = mapElem(a, (x) -> x + s)
-pub def (Scalar a, Sub a) => subScalar(a: NdArray a, s: a): NdArray a = mapElem(a, (x) -> x - s)
-pub def (Scalar a, Mul a) => scale(a: NdArray a, s: a): NdArray a = mapElem(a, (x) -> x * s)
-pub def (Scalar a, Div a) => divScalar(a: NdArray a, s: a): NdArray a = mapElem(a, (x) -> x / s)
+pub def (Scalar a, Add a a a) => addScalar(a: NdArray a, s: a): NdArray a = mapElem(a, (x) -> x + s)
+pub def (Scalar a, Sub a a a) => subScalar(a: NdArray a, s: a): NdArray a = mapElem(a, (x) -> x - s)
+pub def (Scalar a, Mul a a a) => scale(a: NdArray a, s: a): NdArray a = mapElem(a, (x) -> x * s)
+pub def (Scalar a, Div a a a) => divScalar(a: NdArray a, s: a): NdArray a = mapElem(a, (x) -> x / s)
 pub def (Real a) => powScalar(a: NdArray a, p: a): NdArray a = mapElem(a, (x) -> realPow(x, p))
 
 pub def (Real a) => neg(a: NdArray a): NdArray a = mapElem(a, (x) -> realNeg(x))
@@ -140,7 +140,7 @@ pub def (Real a) => cosArr(a: NdArray a): NdArray a = mapElem(a, (x) -> realCos(
 pub def (Real a) => tanhArr(a: NdArray a): NdArray a = mapElem(a, (x) -> realTanh(x))
 pub def (Real a) => floorArr(a: NdArray a): NdArray a = mapElem(a, (x) -> realFloor(x))
 pub def (Real a) => ceilArr(a: NdArray a): NdArray a = mapElem(a, (x) -> realCeil(x))
-pub def (Scalar a, Mul a) => square(a: NdArray a): NdArray a = mapElem(a, (x) -> x * x)
+pub def (Scalar a, Mul a a a) => square(a: NdArray a): NdArray a = mapElem(a, (x) -> x * x)
 
 /// Clamp all elements into `[lo, hi]` (preserves NaN).
 pub def (Real a, Ord a) => clip(a: NdArray a, lo: a, hi: a): NdArray a =
@@ -239,15 +239,15 @@ def (Scalar a) => broadcastColImpl(m: NdArray a, v: NdArray a, f: (a, a) -> a): 
     }
 }
 
-pub def (Scalar a, Add a) => addRow(m: NdArray a, v: NdArray a): Result (NdArray a) NumErr = broadcastRowImpl(m, v, (x, y) -> x + y)
-pub def (Scalar a, Sub a) => subRow(m: NdArray a, v: NdArray a): Result (NdArray a) NumErr = broadcastRowImpl(m, v, (x, y) -> x - y)
-pub def (Scalar a, Mul a) => mulRow(m: NdArray a, v: NdArray a): Result (NdArray a) NumErr = broadcastRowImpl(m, v, (x, y) -> x * y)
-pub def (Scalar a, Div a) => divRow(m: NdArray a, v: NdArray a): Result (NdArray a) NumErr = broadcastRowImpl(m, v, (x, y) -> x / y)
+pub def (Scalar a, Add a a a) => addRow(m: NdArray a, v: NdArray a): Result (NdArray a) NumErr = broadcastRowImpl(m, v, (x, y) -> x + y)
+pub def (Scalar a, Sub a a a) => subRow(m: NdArray a, v: NdArray a): Result (NdArray a) NumErr = broadcastRowImpl(m, v, (x, y) -> x - y)
+pub def (Scalar a, Mul a a a) => mulRow(m: NdArray a, v: NdArray a): Result (NdArray a) NumErr = broadcastRowImpl(m, v, (x, y) -> x * y)
+pub def (Scalar a, Div a a a) => divRow(m: NdArray a, v: NdArray a): Result (NdArray a) NumErr = broadcastRowImpl(m, v, (x, y) -> x / y)
 
-pub def (Scalar a, Add a) => addCol(m: NdArray a, v: NdArray a): Result (NdArray a) NumErr = broadcastColImpl(m, v, (x, y) -> x + y)
-pub def (Scalar a, Sub a) => subCol(m: NdArray a, v: NdArray a): Result (NdArray a) NumErr = broadcastColImpl(m, v, (x, y) -> x - y)
-pub def (Scalar a, Mul a) => mulCol(m: NdArray a, v: NdArray a): Result (NdArray a) NumErr = broadcastColImpl(m, v, (x, y) -> x * y)
-pub def (Scalar a, Div a) => divCol(m: NdArray a, v: NdArray a): Result (NdArray a) NumErr = broadcastColImpl(m, v, (x, y) -> x / y)
+pub def (Scalar a, Add a a a) => addCol(m: NdArray a, v: NdArray a): Result (NdArray a) NumErr = broadcastColImpl(m, v, (x, y) -> x + y)
+pub def (Scalar a, Sub a a a) => subCol(m: NdArray a, v: NdArray a): Result (NdArray a) NumErr = broadcastColImpl(m, v, (x, y) -> x - y)
+pub def (Scalar a, Mul a a a) => mulCol(m: NdArray a, v: NdArray a): Result (NdArray a) NumErr = broadcastColImpl(m, v, (x, y) -> x * y)
+pub def (Scalar a, Div a a a) => divCol(m: NdArray a, v: NdArray a): Result (NdArray a) NumErr = broadcastColImpl(m, v, (x, y) -> x / y)
 
 // ============================================================================
 // Masks & Conditional Selection (64-bit Offset Safe)
